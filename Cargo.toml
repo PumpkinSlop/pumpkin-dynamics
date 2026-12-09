@@ -1,0 +1,23 @@
+[package]
+name = "pumpkin-dynamics"
+description = "Pumpkin Dynamics: power generators for PumpkinSlop (Stirling Dynamo)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/PumpkinSlop/pumpkin-dynamics"
+rust-version = "1.97"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+pumpkin-modkit = { git = "https://github.com/PumpkinSlop/modkit", rev = "cbe60178628c82c3b3d132db2572fa68ac75b17c" }
+pumpkin-plugin-api = { package = "pumpkin-plugin-api-v0_2", git = "https://github.com/PumpkinSlop/Pumpkin", rev = "9d4c930ab0854043d2f432a07b10221c93f8a8bb" }
+tracing = "0.1"
+
+[profile.release]
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = true
