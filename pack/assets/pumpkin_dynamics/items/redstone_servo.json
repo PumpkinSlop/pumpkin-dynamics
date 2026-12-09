@@ -1,0 +1,6 @@
+{
+ "model": {
+  "type": "minecraft:model",
+  "model": "pumpkin_dynamics:item/redstone_servo"
+ }
+}
