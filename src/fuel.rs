@@ -24,9 +24,9 @@ pub fn burn_ticks(item: &str) -> Option<i64> {
         "bamboo" | "scaffolding" => 50,
         "stick" => 100,
         "bowl" => 100,
-        "crafting_table" | "cartography_table" | "fletching_table" | "smithing_table"
-        | "loom" | "bookshelf" | "chiseled_bookshelf" | "lectern" | "composter" | "barrel"
-        | "chest" | "trapped_chest" | "jukebox" | "note_block" | "daylight_detector" => 300,
+        "crafting_table" | "cartography_table" | "fletching_table" | "smithing_table" | "loom"
+        | "bookshelf" | "chiseled_bookshelf" | "lectern" | "composter" | "barrel" | "chest"
+        | "trapped_chest" | "jukebox" | "note_block" | "daylight_detector" => 300,
         "bamboo_block" | "stripped_bamboo_block" => 300,
         _ => 0,
     };
@@ -66,9 +66,24 @@ pub fn burn_ticks(item: &str) -> Option<i64> {
 
 fn is_stone_like(id: &str) -> bool {
     [
-        "stone", "cobble", "brick", "andesite", "diorite", "granite", "deepslate", "blackstone",
-        "quartz", "purpur", "prismarine", "sandstone", "copper", "iron", "tuff", "mud",
-        "polished", "weighted",
+        "stone",
+        "cobble",
+        "brick",
+        "andesite",
+        "diorite",
+        "granite",
+        "deepslate",
+        "blackstone",
+        "quartz",
+        "purpur",
+        "prismarine",
+        "sandstone",
+        "copper",
+        "iron",
+        "tuff",
+        "mud",
+        "polished",
+        "weighted",
     ]
     .iter()
     .any(|w| id.contains(w))
@@ -95,8 +110,44 @@ pub fn generate(pending: i64, room: i64) -> i64 {
     GEN_PER_TICK.min(pending).min(room).max(0)
 }
 
+/// Saved dynamo data as JSON text.
+#[must_use]
+pub fn save_json(pending: i64, stored: i64) -> String {
+    format!("{{\"pending\":{pending},\"stored\":{stored}}}")
+}
+
+/// Reads `(pending, stored)` from [`save_json`] text, clamped to valid ranges.
+#[must_use]
+pub fn load_json(text: &str) -> Option<(i64, i64)> {
+    let field = |name: &str| -> Option<i64> {
+        let at = text.find(&format!("\"{name}\":"))? + name.len() + 3;
+        let rest = &text[at..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    };
+    Some((
+        field("pending")?.clamp(0, MAX_FUEL),
+        field("stored")?.clamp(0, BUFFER),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn save_round_trips_and_clamps() {
+        assert_eq!(
+            super::load_json(&super::save_json(16_000, 250)),
+            Some((16_000, 250))
+        );
+        assert_eq!(
+            super::load_json(&super::save_json(-5, 99_999_999)),
+            Some((0, super::BUFFER))
+        );
+        assert_eq!(super::load_json("garbage"), None);
+    }
+
     use super::*;
 
     #[test]

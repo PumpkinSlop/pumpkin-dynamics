@@ -46,7 +46,13 @@ pub const fn output_offset(facing: usize) -> (i32, i32, i32) {
 }
 
 /// A shaped recipe: id, output, count, rows, keys.
-pub type Shaped = (&'static str, &'static str, u8, &'static [&'static str], &'static [(char, &'static str)]);
+pub type Shaped = (
+    &'static str,
+    &'static str,
+    u8,
+    &'static [&'static str],
+    &'static [(char, &'static str)],
+);
 
 /// Crafting recipes (original shapes).
 pub const RECIPES: &[Shaped] = &[
