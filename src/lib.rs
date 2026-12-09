@@ -11,6 +11,7 @@
 
 pub mod content;
 pub mod fuel;
+pub mod nbt;
 
 #[cfg(target_family = "wasm")]
 mod plugin;

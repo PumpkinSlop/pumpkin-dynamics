@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use pumpkin_modkit::energy::{self, Buffer};
 use pumpkin_plugin_api::events::{
-    BlockBreakEvent, BlockPlaceEvent, EventHandler, EventRef, PlayerInteractEvent,
-    PlayerJoinEvent, PluginBlockEntityTickEvent,
+    BlockBreakEvent, BlockPlaceEvent, EventHandler, EventRef, PlayerInteractEvent, PlayerJoinEvent,
+    PluginBlockEntityTickEvent,
 };
 use pumpkin_plugin_api::host::block_content::{
     self, BlockDefinition, BlockDrops, BlockProperty, BlockShape, PropertyKind, PropertyValue,
@@ -36,7 +36,12 @@ struct Key {
 
 impl Key {
     fn new(world: &World, pos: BlockPos) -> Self {
-        Self { world: world.get_id(), x: pos.x, y: pos.y, z: pos.z }
+        Self {
+            world: world.get_id(),
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+        }
     }
 }
 
@@ -44,6 +49,11 @@ impl Key {
 struct Dynamo {
     /// Fuel energy waiting to burn (PF).
     pending: i64,
+    /// Saved data was read back (or the block is new).
+    restored: bool,
+    /// Ticks since the last save, and the values last saved.
+    since_save: u32,
+    saved: (i64, i64),
 }
 
 #[derive(Default)]
@@ -125,7 +135,10 @@ fn definition() -> BlockDefinition {
         key: DYNAMO.into(),
         // Sorted by name: `active`, then `facing` (see content::state_index).
         properties: vec![
-            BlockProperty { name: "active".into(), kind: PropertyKind::Boolean },
+            BlockProperty {
+                name: "active".into(),
+                kind: PropertyKind::Boolean,
+            },
             BlockProperty {
                 name: "facing".into(),
                 kind: PropertyKind::Enumeration(
@@ -134,8 +147,14 @@ fn definition() -> BlockDefinition {
             },
         ],
         default_state: vec![
-            PropertyValue { name: "active".into(), value: "false".into() },
-            PropertyValue { name: "facing".into(), value: "north".into() },
+            PropertyValue {
+                name: "active".into(),
+                value: "false".into(),
+            },
+            PropertyValue {
+                name: "facing".into(),
+                value: "north".into(),
+            },
         ],
         hardness: 2.0,
         blast_resistance: 6.0,
@@ -197,10 +216,15 @@ async fn build_pack() -> Result<()> {
     let builder = resource_pack::create_builder();
     for (path, data) in crate::pack::PACK_FILES {
         if path.starts_with("assets/") || *path == "pack.mcmeta" {
-            builder.add_asset(path, data).map_err(|e| format!("pack {path}: {e}"))?;
+            builder
+                .add_asset(path, data)
+                .map_err(|e| format!("pack {path}: {e}"))?;
         }
     }
-    let built = builder.build().await.map_err(|e| format!("pack build: {e}"))?;
+    let built = builder
+        .build()
+        .await
+        .map_err(|e| format!("pack build: {e}"))?;
     tracing::info!(sha1 = %built.sha1, url = %built.url, "pumpkin_dynamics pack built");
     STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -218,7 +242,11 @@ fn dynamo_state(world: &World, pos: BlockPos) -> Option<(bool, usize)> {
 }
 
 fn ensure_buffer(world: World, pos: BlockPos) {
-    let _ = energy::create(world, pos, Buffer::new(fuel::BUFFER, fuel::GEN_PER_TICK, fuel::MAX_PUSH));
+    let _ = energy::create(
+        world,
+        pos,
+        Buffer::new(fuel::BUFFER, fuel::GEN_PER_TICK, fuel::MAX_PUSH),
+    );
 }
 
 fn track(world: &World, pos: BlockPos) {
@@ -235,8 +263,19 @@ impl EventHandler<BlockPlaceEvent> for OnPlace {
         if ev.block_placed != DYNAMO || ev.cancelled {
             return;
         }
-        let _ = ev.target_world.set_plugin_block_entity(ev.block_pos, DYNAMO);
+        let _ = ev
+            .target_world
+            .set_plugin_block_entity(ev.block_pos, DYNAMO);
         track(&ev.target_world, ev.block_pos);
+        STATE.with(|s| {
+            if let Some(d) = s
+                .borrow_mut()
+                .dynamos
+                .get_mut(&Key::new(&ev.target_world, ev.block_pos))
+            {
+                d.restored = true;
+            }
+        });
         if let Ok(ev) = event.get() {
             ensure_buffer(ev.target_world, ev.block_pos);
         }
@@ -307,7 +346,10 @@ fn status(player: &Player, world: World, pos: BlockPos, key: &Key) {
             fuel::GEN_PER_TICK
         )
     } else {
-        format!("Stirling Dynamo: {stored}/{} PF, no fuel (right-click with coal, wood...)", fuel::BUFFER)
+        format!(
+            "Stirling Dynamo: {stored}/{} PF, no fuel (right-click with coal, wood...)",
+            fuel::BUFFER
+        )
     };
     player.send_system_message(TextComponent::text(&msg), true);
 }
@@ -335,9 +377,50 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                 Buffer::new(fuel::BUFFER, fuel::GEN_PER_TICK, fuel::MAX_PUSH)
             }
         };
+        let needs_restore =
+            STATE.with(|s| s.borrow().dynamos.get(&key).is_some_and(|d| !d.restored));
+        if needs_restore {
+            let saved = ev
+                .target_world
+                .get_block_entity_nbt(pos)
+                .and_then(|b| crate::nbt::read_dyn_data(&b))
+                .and_then(|t| fuel::load_json(&t));
+            STATE.with(|s| {
+                if let Some(d) = s.borrow_mut().dynamos.get_mut(&key) {
+                    d.restored = true;
+                    if let Some((p, _)) = saved {
+                        d.pending = p;
+                    }
+                }
+            });
+            if let Some((_, stored)) = saved {
+                if stored > 0 {
+                    if let Some(w) = world() {
+                        ensure_buffer(w, pos);
+                    }
+                    if let Some(w) = world() {
+                        // set_storage's rates would cap this; refill in max-insert steps.
+                        let mut left = stored;
+                        while left > 0 {
+                            let n = world().map_or(0, |w| energy::give(w, pos, left));
+                            if n <= 0 {
+                                break;
+                            }
+                            left -= n;
+                        }
+                        drop(w);
+                    }
+                }
+            }
+        }
+        let buffer = world().and_then(|w| energy::get(w, pos)).unwrap_or(buffer);
         let pending = STATE.with(|s| s.borrow().dynamos.get(&key).map_or(0, |d| d.pending));
         let made = fuel::generate(pending, buffer.room());
-        let made = if made > 0 { world().map_or(0, |w| energy::give(w, pos, made)) } else { 0 };
+        let made = if made > 0 {
+            world().map_or(0, |w| energy::give(w, pos, made))
+        } else {
+            0
+        };
         if made > 0 {
             STATE.with(|s| {
                 if let Some(d) = s.borrow_mut().dynamos.get_mut(&key) {
@@ -346,7 +429,12 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             });
         }
         let is_dynamo = |p: BlockPos| {
-            let k = Key { world: key.world.clone(), x: p.x, y: p.y, z: p.z };
+            let k = Key {
+                world: key.world.clone(),
+                x: p.x,
+                y: p.y,
+                z: p.z,
+            };
             STATE.with(|s| s.borrow().dynamos.contains_key(&k))
         };
         energy::push_to_neighbours(
@@ -356,12 +444,41 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             fuel::MAX_PUSH,
             is_dynamo,
         );
+        let stored_now = world()
+            .and_then(|w| energy::get(w, pos))
+            .map_or(0, |b| b.stored);
+        let pending_now = STATE.with(|s| s.borrow().dynamos.get(&key).map_or(0, |d| d.pending));
+        let save = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let Some(d) = st.dynamos.get_mut(&key) else {
+                return false;
+            };
+            d.since_save += 1;
+            if d.since_save >= 40 && d.saved != (pending_now, stored_now) {
+                d.since_save = 0;
+                d.saved = (pending_now, stored_now);
+                true
+            } else {
+                if d.since_save >= 40 {
+                    d.since_save = 0;
+                }
+                false
+            }
+        });
+        if save {
+            let bytes = crate::nbt::write_be(DYNAMO, &fuel::save_json(pending_now, stored_now));
+            let _ = ev.target_world.set_block_entity_nbt(pos, &bytes);
+        }
         let now_active = made > 0 || (pending > 0 && buffer.room() == 0);
         if now_active != active {
             let base = STATE.with(|s| s.borrow().base);
             let id = base + content::state_index(now_active, facing);
             ev.target_world
-                .set_block_state(pos, id as u16, BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE)
+                .set_block_state(
+                    pos,
+                    id as u16,
+                    BlockFlags::NOTIFY_LISTENERS | BlockFlags::FORCE_STATE,
+                )
                 .await;
         }
     }
@@ -371,11 +488,14 @@ struct OnJoin;
 impl EventHandler<PlayerJoinEvent> for OnJoin {
     async fn handle(&self, _server: Server, event: EventRef<'_, PlayerJoinEvent>) {
         let Ok(ev) = event.get() else { return };
-        let (sha1, url) = STATE.with(|s| (s.borrow().pack_sha1.clone(), s.borrow().pack_url.clone()));
+        let (sha1, url) =
+            STATE.with(|s| (s.borrow().pack_sha1.clone(), s.borrow().pack_url.clone()));
         if sha1.is_empty() || url.is_empty() {
             return;
         }
-        let Some(java) = ev.player.as_java() else { return };
+        let Some(java) = ev.player.as_java() else {
+            return;
+        };
         // A different pack id from other plugins' packs, so both stay applied.
         let mut id = ev.player.get_id();
         id.high ^= 0x5044_594e_414d_4943;
