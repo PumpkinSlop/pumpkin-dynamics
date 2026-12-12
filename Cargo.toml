@@ -12,8 +12,8 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
-pumpkin-modkit = { git = "https://github.com/PumpkinSlop/modkit", rev = "cbe60178628c82c3b3d132db2572fa68ac75b17c" }
-pumpkin-plugin-api = { package = "pumpkin-plugin-api-v0_2", git = "https://github.com/PumpkinSlop/Pumpkin", rev = "9d4c930ab0854043d2f432a07b10221c93f8a8bb" }
+pumpkin-modkit = { git = "https://github.com/PumpkinSlop/modkit", rev = "50d56bec253d97573d7188edad995e71d8596d69" }
+pumpkin-plugin-api = { git = "https://github.com/PumpkinSlop/Pumpkin", rev = "d621e90ee0f89f7afe9019fa3810d94e476464fa" }
 tracing = "0.1"
 
 [profile.release]

@@ -30,4 +30,4 @@ block with an insertable buffer receives power (for example a Jack O'Storage Con
 
 ## Build
 
-`cargo build --release --target wasm32-wasip2` → `target/wasm32-wasip2/release/pumpkin_dynamics.wasm`.
+`cargo build --release --target wasm32-wasip3` → `target/wasm32-wasip3/release/pumpkin_dynamics.wasm`.
