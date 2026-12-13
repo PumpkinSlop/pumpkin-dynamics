@@ -192,7 +192,7 @@ pub fn slot_insert(slot: &mut FuelSlot, item: &str, count: u8) -> u8 {
 }
 
 /// [`slot_insert`] with a caller-supplied fuel predicate (other dynamo kinds).
-pub fn slot_insert_if(
+fn slot_insert_if(
     slot: &mut FuelSlot,
     item: &str,
     count: u8,

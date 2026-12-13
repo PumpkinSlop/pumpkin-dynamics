@@ -1,4 +1,4 @@
-# Runtime: load modkit-core.wasm (not modkit-energy.wasm) beside pumpkin_dynamics.wasm.
+# Runtime: load modkit-core.wasm beside pumpkin_dynamics.wasm.
 name: ci
 
 on:
