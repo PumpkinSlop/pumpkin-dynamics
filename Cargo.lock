@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "pumpkin-modkit"
 version = "0.1.0"
-source = "git+https://github.com/PumpkinSlop/modkit?rev=98d3c19eee2944acf7cd951ba20c3243f71d20f5#98d3c19eee2944acf7cd951ba20c3243f71d20f5"
+source = "git+https://github.com/PumpkinSlop/modkit?rev=1d5fb13ff13d28b8efff783c6b97cba1d11fa0e8#1d5fb13ff13d28b8efff783c6b97cba1d11fa0e8"
 dependencies = [
  "pumpkin-plugin-api",
  "serde",

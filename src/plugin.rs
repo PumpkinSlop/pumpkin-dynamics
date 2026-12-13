@@ -4,10 +4,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use pumpkin_modkit::energy::{self, Buffer};
+use pumpkin_modkit::fluid::{self, Tank};
 use pumpkin_modkit::item::Icon;
+use pumpkin_modkit::redstone;
 use pumpkin_plugin_api::events::{
     BlockBreakEvent, BlockPlaceEvent, EventHandler, EventRef, InventoryClickEvent,
     InventoryCloseEvent, PlayerInteractEvent, PlayerJoinEvent, PluginBlockEntityTickEvent,
+    PluginBlockNeighborUpdateEvent,
 };
 use pumpkin_plugin_api::gui::Gui;
 use pumpkin_plugin_api::host::block_content::{
@@ -35,6 +38,8 @@ use crate::content;
 use crate::fuel;
 use crate::fuel::FuelStack;
 use crate::kinds::Kind;
+use crate::rs;
+use crate::tanks;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -47,7 +52,7 @@ struct Key {
 impl Key {
     fn new(world: &World, pos: BlockPos) -> Self {
         Self {
-            world: world.get_id(),
+            world: energy::world_id(world),
             x: pos.x,
             y: pos.y,
             z: pos.z,
@@ -76,6 +81,12 @@ struct Dynamo {
     ui_last: Option<View>,
     /// Installed augments.
     augments: augments::Installed,
+    /// Thermal RS Control: Ignore / High / Low.
+    rs: rs::Mode,
+    /// Last neighbour-power sample (updated on tick and neighbour hook).
+    powered: bool,
+    /// `modkit-core` tank was registered (place / first load). Skip per-tick `create`.
+    tank_ready: bool,
 }
 
 /// Everything the screen shows.
@@ -87,6 +98,9 @@ struct View {
     stored: i64,
     slot: fuel::FuelSlot,
     augments: augments::Installed,
+    rs: rs::Mode,
+    powered: bool,
+    tank: Option<Tank>,
 }
 
 /// An open dynamo screen.
@@ -126,7 +140,7 @@ impl Plugin for DynamicsPlugin {
             authors: vec!["PumpkinSlop".into()],
             description: "Pumpkin Dynamics: Thermal-style dynamos and sneak-install augments."
                 .into(),
-            dependencies: vec![pumpkin_modkit::energy::PLUGIN_ID.into()],
+            dependencies: vec![energy::PLUGIN_ID.into()],
             permissions: vec![
                 permissions::FS_READ_DATA.into(),
                 permissions::FS_WRITE_DATA.into(),
@@ -178,6 +192,13 @@ impl Plugin for DynamicsPlugin {
             false,
         );
         context.register_event_handler::<PlayerJoinEvent, _>(OnJoin, EventPriority::Normal, false);
+        // Same WIT event as `redstone::install_neighbor_hook`. We register ourselves so
+        // the handler has a World handle for `is_powered`.
+        context.register_event_handler::<PluginBlockNeighborUpdateEvent, _>(
+            OnNeighbor,
+            EventPriority::Normal,
+            false,
+        );
         let n = STATE.with(|s| s.borrow().ranges.len());
         tracing::info!(dynamos = n, recipes, "pumpkin_dynamics loaded");
         Ok(())
@@ -352,7 +373,7 @@ fn range_base(kind: Kind) -> Option<u32> {
     STATE.with(|s| s.borrow().ranges.get(kind.key()).map(|r| r.0))
 }
 
-/// modkit's own `BlockPos` (used by the `modkit-energy` client) from the host position.
+/// modkit's own `BlockPos` (used by the `modkit-core` client) from the host position.
 fn epos(pos: BlockPos) -> pumpkin_modkit::chunk::BlockPos {
     pumpkin_modkit::chunk::BlockPos::new(pos.x, pos.y, pos.z)
 }
@@ -363,6 +384,75 @@ fn ensure_buffer(world: World, pos: BlockPos, augs: augments::Installed) {
         epos(pos),
         Buffer::new(fuel::BUFFER, augs.gen_rate(), augs.push_rate()),
     );
+}
+
+fn dynamo_live(key: &Key) -> bool {
+    STATE.with(|s| s.borrow().dynamos.contains_key(key))
+}
+
+fn tank_is_ready(key: &Key) -> bool {
+    STATE.with(|s| s.borrow().dynamos.get(key).is_some_and(|d| d.tank_ready))
+}
+
+fn mark_tank_ready(key: &Key) {
+    STATE.with(|s| {
+        if let Some(d) = s.borrow_mut().dynamos.get_mut(key) {
+            d.tank_ready = true;
+        }
+    });
+}
+
+/// Register the fluid tank once (place / first load / first pour). Not every tick.
+fn ensure_tank_once(world: &World, pos: BlockPos, key: &Key, kind: Kind) {
+    let Some(spec) = kind.tank() else {
+        return;
+    };
+    if tank_is_ready(key) {
+        return;
+    }
+    if fluid::create_at(&energy::world_id(world), epos(pos), spec.capacity).is_ok() {
+        mark_tank_ready(key);
+    }
+}
+
+fn tank_at(world: &str, pos: BlockPos) -> Option<Tank> {
+    fluid::get_at(world, epos(pos)).ok().flatten()
+}
+
+fn sample_power(world: &World, pos: BlockPos) -> bool {
+    redstone::is_powered(world, epos(pos))
+}
+
+fn rs_mode_of(key: &Key) -> rs::Mode {
+    STATE.with(|s| {
+        s.borrow()
+            .dynamos
+            .get(key)
+            .map(|d| d.rs)
+            .unwrap_or_default()
+    })
+}
+
+fn set_powered(key: &Key, powered: bool) {
+    STATE.with(|s| {
+        if let Some(d) = s.borrow_mut().dynamos.get_mut(key) {
+            d.powered = powered;
+        }
+    });
+}
+
+const RS_SLOT: i16 = 4;
+
+fn to_saved(d: &Dynamo, stored: i64) -> fuel::Saved {
+    fuel::Saved {
+        pending: d.pending,
+        stored,
+        burn_total: d.burn_total,
+        fuel: d.slot.clone(),
+        output: d.augments.output,
+        efficiency: d.augments.efficiency,
+        rs: d.rs,
+    }
 }
 
 fn augs_of(key: &Key) -> augments::Installed {
@@ -399,12 +489,9 @@ impl EventHandler<BlockPlaceEvent> for OnPlace {
             .target_world
             .set_plugin_block_entity(ev.block_pos, kind.key());
         track(&ev.target_world, ev.block_pos, kind);
+        let key = Key::new(&ev.target_world, ev.block_pos);
         STATE.with(|s| {
-            if let Some(d) = s
-                .borrow_mut()
-                .dynamos
-                .get_mut(&Key::new(&ev.target_world, ev.block_pos))
-            {
+            if let Some(d) = s.borrow_mut().dynamos.get_mut(&key) {
                 d.restored = true;
             }
         });
@@ -414,6 +501,9 @@ impl EventHandler<BlockPlaceEvent> for OnPlace {
                 ev.block_pos,
                 augments::Installed::default(),
             );
+        }
+        if let Ok(ev) = event.get() {
+            ensure_tank_once(&ev.target_world, ev.block_pos, &key, kind);
         }
     }
 }
@@ -428,7 +518,9 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
             return;
         }
         let key = Key::new(&ev.target_world, ev.block_pos);
-        let is_dynamo = dynamo_at(&ev.target_world, ev.block_pos).is_some();
+        let kind = dynamo_at(&ev.target_world, ev.block_pos).map(|(k, _, _)| k);
+        let is_dynamo = kind.is_some();
+        let has_tank = kind.is_some_and(|k| k.tank().is_some());
         // Unrestored RAM is an empty stub from track(); load DynData first so
         // that stub cannot skip or overwrite the real fuel/augments.
         restore_saved(&ev.target_world, ev.block_pos, &key);
@@ -436,21 +528,18 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
         let disk = nbt
             .and_then(|b| crate::nbt::read_dyn_data(&b))
             .and_then(|t| fuel::load_json(&t));
+        let wid = energy::world_id(&ev.target_world);
         let removed = STATE.with(|s| s.borrow_mut().dynamos.remove(&key));
+        if has_tank {
+            let _ = fluid::remove_at(&wid, epos(ev.block_pos));
+        }
         if removed.is_some() || is_dynamo {
             energy::remove(ev.target_world, epos(ev.block_pos));
         }
         if !ev.should_drop {
             return;
         }
-        let ram = removed.as_ref().map(|d| fuel::Saved {
-            pending: d.pending,
-            stored: 0,
-            burn_total: d.burn_total,
-            fuel: d.slot.clone(),
-            output: d.augments.output,
-            efficiency: d.augments.efficiency,
-        });
+        let ram = removed.as_ref().map(|d| to_saved(d, 0));
         let restored = removed.as_ref().is_some_and(|d| d.restored);
         let saved = fuel::break_drop(ram, restored, disk);
         let Some(saved) = saved else { return };
@@ -500,6 +589,19 @@ impl EventHandler<PlayerInteractEvent> for OnInteract {
         if ev.player.is_sneaking() {
             if try_install_augment(&ev.player, &ev.target_world, ev.clicked_pos, ev.hand).await {
                 let _ = event.update(|e| e.cancelled = true);
+                return;
+            }
+            // Sneak + fill container: pour into the tank, do not place the item.
+            if let Some(pos) = ev.clicked_pos
+                && let Some((kind, _, _)) = dynamo_at(&ev.target_world, pos)
+            {
+                let _ = ev.target_world.set_plugin_block_entity(pos, kind.key());
+                track(&ev.target_world, pos, kind);
+                let key = Key::new(&ev.target_world, pos);
+                restore_saved(&ev.target_world, pos, &key);
+                if try_fill_tank_from_hand(&ev.player, &ev.target_world, pos, kind, ev.hand).await {
+                    let _ = event.update(|e| e.cancelled = true);
+                }
             }
             return;
         }
@@ -511,8 +613,10 @@ impl EventHandler<PlayerInteractEvent> for OnInteract {
         let _ = ev.target_world.set_plugin_block_entity(pos, kind.key());
         track(&ev.target_world, pos, kind);
         let key = Key::new(&ev.target_world, pos);
-        if should_open(&ev.player, &key) {
-            restore_saved(&ev.target_world, pos, &key);
+        restore_saved(&ev.target_world, pos, &key);
+        let filled =
+            try_fill_tank_from_hand(&ev.player, &ev.target_world, pos, kind, ev.hand).await;
+        if !filled && should_open(&ev.player, &key) {
             open_screen(&ev.player, key, pos, kind).await;
         }
     }
@@ -571,6 +675,8 @@ async fn open_screen(player: &Player, key: Key, pos: BlockPos, kind: Kind) {
 
 /// Current numbers of the dynamo at `pos`.
 fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
+    let wid = energy::world_id(&world);
+    let tank = kind.tank().and_then(|_| tank_at(&wid, pos));
     let stored = energy::get(world, epos(pos)).map_or(0, |b| b.stored);
     STATE.with(|s| {
         s.borrow().dynamos.get(key).map_or(
@@ -581,6 +687,9 @@ fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
                 stored,
                 slot: None,
                 augments: augments::Installed::default(),
+                rs: rs::Mode::Ignore,
+                powered: false,
+                tank: tank.clone(),
             },
             |d| View {
                 kind: d.kind,
@@ -589,6 +698,9 @@ fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
                 stored,
                 slot: d.slot.clone(),
                 augments: d.augments,
+                rs: d.rs,
+                powered: d.powered,
+                tank: tank.clone(),
             },
         )
     })
@@ -604,14 +716,25 @@ async fn render(inv: &Inventory, v: &View) {
     } else {
         0
     };
-    let (gen_name, gen_state) = if generating > 0 {
+    let rs_ok = v.rs.allows(v.powered);
+    let tank_fuel = v.tank.as_ref().is_some_and(|t| !t.is_empty());
+    let (gen_name, gen_state) = if !rs_ok {
+        (
+            "Generating 0 PF/t".to_owned(),
+            match v.rs {
+                rs::Mode::High => "Paused: redstone High (need signal)",
+                rs::Mode::Low => "Paused: redstone Low (need no signal)",
+                rs::Mode::Ignore => "Paused: redstone",
+            },
+        )
+    } else if generating > 0 {
         (format!("Generating {generating} PF/t"), "Burning fuel")
     } else if burning {
         (
             "Generating 0 PF/t".to_owned(),
             "Paused: energy buffer is full",
         )
-    } else if v.slot.is_some() {
+    } else if v.slot.is_some() || tank_fuel {
         ("Generating 0 PF/t".to_owned(), "Starting up")
     } else {
         ("Generating 0 PF/t".to_owned(), v.kind.empty_prompt())
@@ -622,7 +745,7 @@ async fn render(inv: &Inventory, v: &View) {
         .lore(format!("Burns {rate} PF/t while fueled"));
 
     let pct = fuel::burn_percent(v.pending, v.burn_total);
-    let burn_icon = if burning {
+    let mut burn_icon = if burning {
         Icon::new("minecraft:blaze_powder")
             .name(format!("Burn progress {pct}%"))
             .lore(fuel::bar(pct, 100, 20))
@@ -635,6 +758,19 @@ async fn render(inv: &Inventory, v: &View) {
             .name("Burn progress: idle")
             .lore(fuel::bar(0, 100, 20))
     };
+    if let Some(t) = &v.tank {
+        let name = if t.fluid.is_empty() {
+            "empty".to_owned()
+        } else {
+            t.fluid.clone()
+        };
+        burn_icon = burn_icon.lore(format!(
+            "Tank {} {} / {} mB",
+            name,
+            fuel::group(t.amount),
+            fuel::group(t.capacity)
+        ));
+    }
 
     let energy_icon = Icon::new("minecraft:redstone_block")
         .name(format!(
@@ -646,8 +782,11 @@ async fn render(inv: &Inventory, v: &View) {
         .lore(format!("{}% full", v.stored * 100 / fuel::BUFFER));
 
     let extra = v.augments.label();
-    let mut out = Icon::new("minecraft:hopper")
-        .name(format!("Pushes up to {} PF/t", v.augments.push_rate()))
+    let powered = if v.powered { "powered" } else { "unpowered" };
+    let mut out = Icon::new(v.rs.icon())
+        .name(format!("RS Control: {} ({powered})", v.rs.label()))
+        .lore("Click to cycle Ignore / High / Low")
+        .lore(format!("Pushes up to {} PF/t", v.augments.push_rate()))
         .lore("Out of the back, then to any other neighbour")
         .lore(v.kind.fuel_hint());
     if !extra.is_empty() {
@@ -688,6 +827,7 @@ fn restore_saved(world: &World, pos: BlockPos, key: &Key) {
                 d.energy_to_give = sv.stored;
                 d.augments.output = sv.output;
                 d.augments.efficiency = sv.efficiency;
+                d.rs = sv.rs;
                 d.saved = Some(sv);
             }
         }
@@ -753,9 +893,22 @@ impl EventHandler<InventoryClickEvent> for OnClick {
             if ev.slot == FUEL_SLOT {
                 let cursor = non_empty(ev.cursor).await;
                 click_fuel_slot(&ev.player, &key, kind, ev.click_type, cursor).await;
+            } else if ev.slot == RS_SLOT {
+                let mode = STATE.with(|s| {
+                    s.borrow_mut().dynamos.get_mut(&key).map(|d| {
+                        d.rs = d.rs.next();
+                        d.rs
+                    })
+                });
+                if mode.is_some_and(|m| m != rs::Mode::Ignore) {
+                    set_powered(&key, sample_power(&world, pos));
+                }
             }
         } else if let Some(item) = non_empty(ev.clicked_item).await {
             shift_in(&ev.player, &key, kind, ev.slot - TOP_SLOTS, item).await;
+        }
+        if let Some(item) = pour_slot_into_tank(&key, kind, pos) {
+            give_or_drop_at_player(&ev.player, ItemStack::new(&item, 1)).await;
         }
         persist(&world, pos, kind, &key);
         refresh_session(&ev.player, skey, &key, pos).await;
@@ -937,6 +1090,16 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         track(&ev.target_world, pos, kind);
         let world = || event.get().ok().map(|e| e.target_world);
         restore_saved(&ev.target_world, pos, &key);
+        ensure_tank_once(&ev.target_world, pos, &key, kind);
+        let rs_mode = rs_mode_of(&key);
+        let powered = if rs_mode == rs::Mode::Ignore {
+            STATE.with(|s| s.borrow().dynamos.get(&key).is_some_and(|d| d.powered))
+        } else {
+            let p = sample_power(&ev.target_world, pos);
+            set_powered(&key, p);
+            p
+        };
+        let run = rs_mode.allows(powered);
         let augs = augs_of(&key);
         if let Some(w) = world() {
             ensure_buffer(w, pos, augs);
@@ -973,33 +1136,70 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let buffer = world()
             .and_then(|w| energy::get(w, epos(pos)))
             .unwrap_or(buffer);
-        // Start the next fuel item once the current one is spent and the buffer has room.
-        let leftover = STATE.with(|s| {
-            s.borrow_mut().dynamos.get_mut(&key).and_then(|d| {
-                fuel::refuel_full(
-                    &mut d.pending,
-                    &mut d.burn_total,
-                    &mut d.slot,
-                    buffer.room(),
-                    |stack| kind.fuel_value_of(stack).map(|v| augs.apply_fuel(v)),
-                    |stack| kind.leftover(&stack.item).map(str::to_owned),
-                )
-                .drop
-            })
-        });
-        if let Some(item) = leftover {
-            let at = (
-                f64::from(pos.x) + 0.5,
-                f64::from(pos.y) + 0.5,
-                f64::from(pos.z) + 0.5,
-            );
-            let _ = ev
-                .target_world
-                .drop_item_naturally(at, ItemStack::new(&item, 1))
-                .await;
+        let drop_at = (
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        );
+        if let Some(spec) = kind.tank() {
+            if let Some(item) = pour_slot_into_tank(&key, kind, pos) {
+                let _ = ev
+                    .target_world
+                    .drop_item_naturally(drop_at, ItemStack::new(&item, 1))
+                    .await;
+            }
+            if run && buffer.room() > 0 {
+                STATE.with(|s| {
+                    if let Some(d) = s.borrow_mut().dynamos.get_mut(&key)
+                        && d.pending < augs.gen_rate()
+                    {
+                        let want = tanks::mb_for_pf(augs.gen_rate() - d.pending, spec.pf_per_mb());
+                        if want > 0
+                            && let Ok(mv) = fluid::extract_at(
+                                &key.world,
+                                epos(pos),
+                                Some(spec.fluid),
+                                want,
+                                false,
+                            )
+                            && mv.amount > 0
+                        {
+                            let pf = tanks::apply_extracted(mv.amount, spec.pf_per_mb(), |v| {
+                                augs.apply_fuel(v)
+                            });
+                            d.pending += pf;
+                            d.burn_total = pf.max(d.burn_total);
+                        }
+                    }
+                });
+            }
+        } else if run {
+            let leftover = STATE.with(|s| {
+                s.borrow_mut().dynamos.get_mut(&key).and_then(|d| {
+                    fuel::refuel_full(
+                        &mut d.pending,
+                        &mut d.burn_total,
+                        &mut d.slot,
+                        buffer.room(),
+                        |stack| kind.fuel_value_of(stack).map(|v| augs.apply_fuel(v)),
+                        |stack| kind.leftover(&stack.item).map(str::to_owned),
+                    )
+                    .drop
+                })
+            });
+            if let Some(item) = leftover {
+                let _ = ev
+                    .target_world
+                    .drop_item_naturally(drop_at, ItemStack::new(&item, 1))
+                    .await;
+            }
         }
         let pending = STATE.with(|s| s.borrow().dynamos.get(&key).map_or(0, |d| d.pending));
-        let made = fuel::generate_at(pending, buffer.room(), augs.gen_rate());
+        let made = if run {
+            fuel::generate_at(pending, buffer.room(), augs.gen_rate())
+        } else {
+            0
+        };
         let made = if made > 0 {
             world().map_or(0, |w| energy::give(w, epos(pos), made))
         } else {
@@ -1021,22 +1221,25 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             };
             STATE.with(|s| s.borrow().dynamos.contains_key(&k))
         };
-        energy::push_to_neighbours(
-            world,
-            epos(pos),
-            Some(content::output_offset(facing)),
-            augs.push_rate(),
-            |p| {
-                is_dynamo(BlockPos {
-                    x: p.x,
-                    y: p.y,
-                    z: p.z,
-                })
-            },
-        );
+        if run {
+            energy::push_to_neighbours(
+                world,
+                epos(pos),
+                Some(content::output_offset(facing)),
+                augs.push_rate(),
+                |p| {
+                    is_dynamo(BlockPos {
+                        x: p.x,
+                        y: p.y,
+                        z: p.z,
+                    })
+                },
+            );
+        }
         let stored_now = world()
             .and_then(|w| energy::get(w, epos(pos)))
             .map_or(0, |b| b.stored);
+        let tank = kind.tank().and_then(|_| tank_at(&key.world, pos));
         let view = STATE.with(|s| {
             s.borrow().dynamos.get(&key).map(|d| View {
                 kind: d.kind,
@@ -1045,6 +1248,9 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                 stored: stored_now,
                 slot: d.slot.clone(),
                 augments: d.augments,
+                rs: d.rs,
+                powered: d.powered,
+                tank: tank.clone(),
             })
         });
         let Some(view) = view else { return };
@@ -1055,6 +1261,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             fuel: view.slot.clone(),
             output: view.augments.output,
             efficiency: view.augments.efficiency,
+            rs: view.rs,
         };
         let save = STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -1101,7 +1308,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             }
         }
         let pending = view.pending;
-        let now_active = made > 0 || (pending > 0 && buffer.room() == 0);
+        let now_active = run && (made > 0 || (pending > 0 && buffer.room() == 0));
         if now_active != active {
             let Some(base) = range_base(kind) else {
                 return;
@@ -1115,6 +1322,24 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                 )
                 .await;
         }
+    }
+}
+
+struct OnNeighbor;
+impl EventHandler<PluginBlockNeighborUpdateEvent> for OnNeighbor {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PluginBlockNeighborUpdateEvent>) {
+        let Ok(ev) = event.get() else { return };
+        let pos = ev.position;
+        let Some((kind, _, _)) = dynamo_at(&ev.target_world, pos) else {
+            return;
+        };
+        track(&ev.target_world, pos, kind);
+        let key = Key::new(&ev.target_world, pos);
+        restore_saved(&ev.target_world, pos, &key);
+        if rs_mode_of(&key) == rs::Mode::Ignore {
+            return;
+        }
+        set_powered(&key, sample_power(&ev.target_world, pos));
     }
 }
 
@@ -1189,19 +1414,137 @@ async fn try_install_augment(
     true
 }
 
+/// Pour one fill container from the fuel slot into the `modkit-core` tank.
+/// Returns a leftover empty container that did not fit in the slot.
+fn pour_slot_into_tank(key: &Key, kind: Kind, pos: BlockPos) -> Option<String> {
+    let spec = kind.tank()?;
+    if !tank_is_ready(key) {
+        if fluid::create_at(&key.world, epos(pos), spec.capacity).is_ok() {
+            mark_tank_ready(key);
+        } else {
+            return None;
+        }
+    }
+    let mut slot = STATE.with(|s| s.borrow().dynamos.get(key).map(|d| d.slot.clone()))?;
+    let at = epos(pos);
+    let pour = tanks::commit_bucket(
+        &mut slot,
+        |i| spec.is_fill_item(i),
+        |i| kind.leftover(i),
+        || fluid::insert_at(&key.world, at, spec.fluid, tanks::BUCKET_MB, true),
+        || fluid::insert_at(&key.world, at, spec.fluid, tanks::BUCKET_MB, false),
+        |n| {
+            let _ = fluid::extract_at(&key.world, at, Some(spec.fluid), n, false);
+        },
+    );
+    STATE.with(|s| {
+        if let Some(d) = s.borrow_mut().dynamos.get_mut(key) {
+            d.slot = slot;
+        }
+    });
+    pour.accepted.then_some(pour.drop).flatten()
+}
+
+/// Empty-container leftover goes to the player, never the dynamo block (break can race).
+async fn give_or_drop_at_player(player: &Player, stack: ItemStack) {
+    let left = player.get_inventory().give_item(stack, false).await;
+    if let Some(rest) = left {
+        let at = player.get_position();
+        let _ = player.get_world().drop_item_naturally(at, rest).await;
+    }
+}
+
+async fn restore_fill_in_hand(player: &Player, hand: Hand, fill: &str, count: u8) {
+    player
+        .set_item_in_hand(hand, Some(ItemStack::new(fill, count)))
+        .await;
+}
+
+/// Right-click with a lava bucket / honey bottle: fill the tank, return the empty container.
+async fn try_fill_tank_from_hand(
+    player: &Player,
+    world: &World,
+    pos: BlockPos,
+    kind: Kind,
+    hand: Hand,
+) -> bool {
+    let Some(spec) = kind.tank() else {
+        return false;
+    };
+    let Some(held) = player.get_item_in_hand(hand) else {
+        return false;
+    };
+    let name = fuel::normalize(&held.get_registry_key().await);
+    if !spec.is_fill_item(&name) {
+        return false;
+    }
+    let have = held.get_count().await;
+    let leftover = kind.leftover(&name);
+    let creative = player.get_gamemode() == GameMode::Creative;
+    let key = Key::new(world, pos);
+    if !dynamo_live(&key) {
+        return false;
+    }
+    ensure_tank_once(world, pos, &key, kind);
+    let wid = energy::world_id(world);
+    let at = epos(pos);
+    let Ok(sim) = fluid::insert_at(&wid, at, spec.fluid, tanks::BUCKET_MB, true) else {
+        return false;
+    };
+    if !tanks::is_full_bucket(sim) {
+        return false;
+    }
+    // Reserve the container before the real insert so a break during later awaits
+    // cannot leave 1000 mB in the tank and the filled bucket in hand.
+    if !creative {
+        if have <= 1 {
+            match leftover {
+                Some(item) => {
+                    player
+                        .set_item_in_hand(hand, Some(ItemStack::new(item, 1)))
+                        .await;
+                }
+                None => player.set_item_in_hand(hand, None).await,
+            }
+        } else {
+            held.set_count(have - 1).await;
+            player.set_item_in_hand(hand, Some(held)).await;
+        }
+        if !dynamo_live(&key) {
+            restore_fill_in_hand(player, hand, &name, have).await;
+            return false;
+        }
+    }
+    let got = fluid::insert_at(&wid, at, spec.fluid, tanks::BUCKET_MB, false).unwrap_or(0);
+    if !tanks::is_full_bucket(got) {
+        if got > 0 {
+            let _ = fluid::extract_at(&wid, at, Some(spec.fluid), got, false);
+        }
+        if !creative {
+            restore_fill_in_hand(player, hand, &name, have).await;
+        }
+        return false;
+    }
+    if !dynamo_live(&key) {
+        let _ = fluid::extract_at(&wid, at, Some(spec.fluid), tanks::BUCKET_MB, false);
+        if !creative {
+            restore_fill_in_hand(player, hand, &name, have).await;
+        }
+        return false;
+    }
+    if !creative
+        && have > 1
+        && let Some(item) = leftover
+    {
+        give_or_drop_at_player(player, ItemStack::new(item, 1)).await;
+    }
+    true
+}
+
 fn persist(world: &World, pos: BlockPos, kind: Kind, key: &Key) {
     restore_saved(world, pos, key);
     let stored = energy::get_at(&energy::world_id(world), epos(pos)).map_or(0, |b| b.stored);
-    let saved = STATE.with(|s| {
-        s.borrow().dynamos.get(key).map(|d| fuel::Saved {
-            pending: d.pending,
-            stored,
-            burn_total: d.burn_total,
-            fuel: d.slot.clone(),
-            output: d.augments.output,
-            efficiency: d.augments.efficiency,
-        })
-    });
+    let saved = STATE.with(|s| s.borrow().dynamos.get(key).map(|d| to_saved(d, stored)));
     let Some(saved) = saved else { return };
     STATE.with(|s| {
         if let Some(d) = s.borrow_mut().dynamos.get_mut(key) {

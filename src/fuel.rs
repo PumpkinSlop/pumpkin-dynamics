@@ -353,6 +353,8 @@ pub struct Saved {
     pub output: bool,
     /// Efficiency augment installed.
     pub efficiency: bool,
+    /// Redstone control mode.
+    pub rs: crate::rs::Mode,
 }
 
 /// Fuel/augments to drop on break: restored RAM wins (newer than last save);
@@ -392,6 +394,9 @@ pub fn save_json(s: &Saved) -> String {
     }
     if s.efficiency {
         text.push_str(",\"efficiency\":true");
+    }
+    if let Some(rs) = s.rs.token() {
+        text.push_str(&format!(",\"rs\":\"{rs}\""));
     }
     text.push('}');
     text
@@ -450,7 +455,19 @@ pub fn load_json(text: &str) -> Option<Saved> {
         fuel,
         output: flag("output"),
         efficiency: flag("efficiency"),
+        rs: parse_rs(text),
     })
+}
+
+fn parse_rs(text: &str) -> crate::rs::Mode {
+    let Some(at) = text.find("\"rs\":\"") else {
+        return crate::rs::Mode::Ignore;
+    };
+    let at = at + "\"rs\":\"".len();
+    let Some(end) = text[at..].find('"') else {
+        return crate::rs::Mode::Ignore;
+    };
+    crate::rs::Mode::from_token(&text[at..at + end])
 }
 
 #[cfg(test)]
@@ -682,10 +699,12 @@ mod tests {
             }),
             output: true,
             efficiency: true,
+            rs: crate::rs::Mode::High,
         };
         assert_eq!(load_json(&save_json(&s)), Some(s));
         let old = load_json("{\"pending\":1,\"stored\":2,\"burn_total\":3}").unwrap();
         assert!(!old.output && !old.efficiency && old.fuel.is_none());
+        assert_eq!(old.rs, crate::rs::Mode::Ignore);
     }
 
     #[test]

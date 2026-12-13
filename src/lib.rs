@@ -2,8 +2,8 @@
 //!
 //! Dynamos burn a fuel list into energy (PF) and push that energy into the block behind
 //! them first, then into any other neighbouring energy receiver (for example a Jack
-//! O'Storage Controller). Energy buffers live in the host registry (see
-//! `pumpkin_modkit::energy`), so any plugin can receive.
+//! O'Storage Controller). Energy buffers and fluid tanks live in `modkit-core` (see
+//! `pumpkin_modkit::energy` / `pumpkin_modkit::fluid`), so any plugin can receive.
 //!
 //! All mechanics are written from scratch; the art is original (see `pack/`).
 
@@ -15,6 +15,8 @@ pub mod disenchant;
 pub mod fuel;
 pub mod kinds;
 pub mod nbt;
+pub mod rs;
+pub mod tanks;
 
 #[cfg(target_family = "wasm")]
 mod plugin;
