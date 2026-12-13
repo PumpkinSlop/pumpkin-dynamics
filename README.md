@@ -4,7 +4,8 @@ Power generators for PumpkinSlop servers (PumpkinMC fork, plugin API v0.2).
 
 Energy unit is **PF** (Pumpkin Flux). Dynamos share one shell: **40 PF/t**, buffer **20 000 PF**,
 push **160 PF/t** (back first, then any other neighbour). Right-click opens a hopper screen
-(generation, burn, fuel slot, stored energy, info). Fuel and burn state persist with the block.
+(generation, burn, fuel slot, stored energy, **RS Control**). Fuel, burn state, and RS mode
+persist with the block. Magmatic / Compression tanks persist in `modkit-core`.
 
 Parity vs Thermal Expansion 1.20: see [docs/PARITY.md](docs/PARITY.md).
 
@@ -13,8 +14,8 @@ Parity vs Thermal Expansion 1.20: see [docs/PARITY.md](docs/PARITY.md).
 | Block | Fuel | Notes |
 |---|---|---|
 | Stirling Dynamo | Vanilla furnace fuel | Coal **16 000 PF**. Numbers frozen. |
-| Magmatic Dynamo | Lava bucket **100 000 PF** | Leftover empty bucket. No tanks. |
-| Compression Dynamo | Honey bottle **20 000 PF** | Creosote-scale stand-in. Leftover glass bottle. |
+| Magmatic Dynamo | Lava **100 000 PF / 1000 mB** | 4000 mB tank (`minecraft:lava`). Bucket use / GUI pour fills tank, empty bucket back. |
+| Compression Dynamo | Honey **20 000 PF / 1000 mB** | 4000 mB tank (`pumpkin_dynamics:honey`). Bottle use / GUI pour fills tank, glass bottle back. |
 | Numismatic Dynamo | Iron/copper nugget **32 000**, gold nugget **64 000**, netherite ingot **320 000** | Coin stand-ins. |
 | Lapidary Dynamo | Diamond **500 000**, emerald **125 000**, lapis/quartz/amethyst/prismarine crystals **40 000** | |
 | Gourmand Dynamo | Food (`nutrition × 1600`, cake **25 600**) | Stew / remainder foods rejected. |
@@ -27,9 +28,9 @@ Sneak-right-click a dynamo with an augment to install (one of each type). Instal
 | Dynamo Output Augment | ×2 PF/t (push 320), −15% energy from fuel |
 | Dynamo Efficiency Augment | +10% energy from fuel |
 
-Energy buffers live in the `modkit-energy` library plugin (reached through `pumpkin_modkit::energy`
-over upstream IPC), so any plugin
-block with an insertable buffer receives power (for example a Jack O'Storage Controller).
+Energy buffers and fluid tanks live in the `modkit-core` library plugin (reached through
+`pumpkin_modkit::energy` / `pumpkin_modkit::fluid` over upstream IPC). Hopper slot 4 cycles
+RS Control: Ignore / High (run when powered) / Low (run when unpowered), default Ignore.
 
 ## Recipes
 
@@ -55,15 +56,18 @@ block with an insertable buffer receives power (for example a Jack O'Storage Con
 
 ## Dependencies
 
-- `pumpkin-modkit` @ `98d3c19` (modkit #15/#16) with `default-features = false, features = ["fork"]`.
-  Energy itself no longer needs the fork: it goes through the `modkit-energy` library plugin over
-  IPC. `fork` is kept only for fork-only host APIs the dynamo still uses: real custom block/item ids
-  (`block-content`, `block-placement`, `item-content`), `plugin-block-entity` ticks, the host
-  `resource-pack` builder, and `player.open-gui` returning the screen sync id (upstream `open-gui`
-  returns nothing, and the fuel screen is tracked by that id).
-- `modkit-energy.wasm` must be loaded next to `pumpkin_dynamics.wasm`; the plugin lists
-  `"modkit-energy"` in its metadata dependencies. Every plugin that shares energy (for example
-  Jack O'Storage) must use `modkit-energy` too, or power will not flow between them.
+- `pumpkin-modkit` @ `1d5fb13` (modkit #18) with `default-features = false, features = ["fork"]`.
+  Energy and fluids go through the `modkit-core` library plugin over IPC (energy *routes* stay
+  `modkit-energy.*`; the recipient / plugin id is `"modkit-core"`). `fork` is kept only for
+  fork-only host APIs the dynamo still uses: real custom block/item ids (`block-content`,
+  `block-placement`, `item-content`), `plugin-block-entity` ticks, `plugin-block-neighbor-update`,
+  the host `resource-pack` builder, and `player.open-gui` returning the screen sync id (upstream
+  `open-gui` returns nothing, and the fuel screen is tracked by that id).
+- `modkit-core.wasm` must be loaded next to `pumpkin_dynamics.wasm`; drop leftover
+  `modkit-energy.wasm`. The plugin lists `"modkit-core"` in its metadata dependencies. Every
+  plugin that shares energy or tanks (Jack O'Storage, pumpkin-tech pipes) must use `modkit-core`
+  too. Host-side, copy `plugins/data/modkit-energy/` → `plugins/data/modkit-core/` before first
+  start if upgrading.
 
 ## Build
 

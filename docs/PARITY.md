@@ -1,13 +1,13 @@
 # Thermal Series dynamo parity
 
 Target: Thermal Expansion / Thermal Foundation **1.20** (Team CoFH).  
-Ours: Pumpkin Dynamics (`pumpkin_dynamics`), energy unit **PF** (Pumpkin Flux) over `modkit-energy`.
+Ours: Pumpkin Dynamics (`pumpkin_dynamics`), energy unit **PF** (Pumpkin Flux) over `modkit-core`.
 
 Mapping: **1 PF = 1 RF** unless a row says otherwise. Stirling was balanced first and is the source of truth for generator rates (40 PF/t, 20,000 PF buffer, 160 PF/t push). Thermal’s dedicated Stirling coal recipe is 24,000 RF; we keep furnace-scaled **16,000 PF** (1600 burn ticks × 10 PF).
 
 Status: `done` / `partial` / `missing` / `blocked-by-platform`.
 
-Platform pin: PumpkinSlop/Pumpkin `d621e90ee`, `pumpkin-plugin-api` wasm32-wasip3, modkit `98d3c19` with `features = ["fork"]`. No new fork WIT/host APIs.
+Platform pin: PumpkinSlop/Pumpkin `d621e90ee`, `pumpkin-plugin-api` wasm32-wasip3, modkit `1d5fb13` (PR #18) with `features = ["fork"]`. No new fork WIT/host APIs. Library plugin id `"modkit-core"` (energy IPC routes still `modkit-energy.*`).
 
 ---
 
@@ -23,13 +23,13 @@ All seven Thermal dynamos share this shell. Stirling already implements a subset
 | Coil / output facing | 6-way `FACING_ALL`; coil **is** the output face | Horizontal 4-way `facing`; coil is always on top; energy leaves the **back** (placement opposite) | **partial** | Adding `up`/`down` to Stirling `facing` would shift inactive state indices and scramble worlds. New dynamos keep the Stirling 4-way layout so models/screens match |
 | Active visual | `active` property + animated face | `active` + 4-frame firebox | **done** | |
 | Fuel pause when buffer full | Continues at **10%** rate (`minProcessTick`), wasting fuel, unless throttle augment | **Stops** when `room == 0` (no waste) | **partial** | Stirling already stops; closer to Thermal+throttle than vanilla Thermal. Full 10%-waste behaviour not copied |
-| Redstone control | Ignored / Low / High via `rs_control_augment` | None | **blocked-by-platform** | `world.wit` has no received-redstone / neighbour-power query. Creeper `is-powered` is unrelated |
+| Redstone control | Ignored / Low / High via `rs_control_augment` | Ignore / High / Low on every dynamo (default Ignore) | **done** | Hopper slot 4 cycles the mode (lever / torch / dust). Persist `rs` in DynData (`"high"` / `"low"`; omit = Ignore). Recheck `modkit-core` `redstone::is_powered` on tick and `plugin-block-neighbor-update`. No augment item (Thermal's RS Control I is built-in) |
 | Waterlogged | `WATERLOGGED` + fluid state | Not waterlogged | **blocked-by-platform** | No plugin fluid-in-block / waterlogged placement API |
-| Item/fluid input sides | All sides except coil; coil input needs Transmission Coil Ducting | Player GUI slot only | **partial** | No item-pipe / fluid-duct APIs. Hoppers-into-plugin-BE not wired |
-| GUI | Machine GUI: fuel, energy, augment tab, redstone/config tabs | Hopper 5-slot: gen, burn, fuel, stored, info | **partial** | Reused on purpose. No augment tab (hopper has no extra slots). Output/efficiency I install by sneak-RMB. `open-gui` screen id is fork-only |
-| Persistence | Block entity NBT (fuel, energy, augments) | DynData JSON: pending, stored, burn_total, fuel stack (+ `enchants`), `output`/`efficiency` flags | **done** for item fuel, leftover buckets/bottles, Disenchantment enchants list, and I-tier augments | Books restore via `add-enchantment` (Enchantments, not StoredEnchantments) — **partial** |
-| Break drops | Block item + inventory | Block item (`SelfItem`) + fuel stack + installed augments | **done** | RAM first; if the dynamo was never ticked into memory, read `DynData` from the block-entity NBT |
-| Energy network | Forge energy caps | `modkit-energy` IPC | **done** | |
+| Item/fluid input sides | All sides except coil; coil input needs Transmission Coil Ducting | Player GUI slot; Magmatic/Compression also `modkit-core` tank inserts | **partial** | pumpkin-tech fluid pipes can insert into the shared tank. No item pipes. Hoppers-into-plugin-BE not wired. No coil-ducting / sided faces |
+| GUI | Machine GUI: fuel, energy, augment tab, redstone/config tabs | Hopper 5-slot: gen, burn, fuel, stored, **RS Control** | **partial** | Reused on purpose. Slot 4 is RS, not a dump slot. No augment tab (hopper has no extra slots). Output/efficiency I install by sneak-RMB. `open-gui` screen id is fork-only |
+| Persistence | Block entity NBT (fuel, energy, augments, tanks) | DynData JSON: pending, stored, burn_total, fuel stack (+ `enchants`), `output`/`efficiency`, `rs`. Tanks in `modkit-core` | **done** for item fuel, leftover buckets/bottles, Disenchantment enchants list, I-tier augments, RS mode, Magmatic/Compression tanks | Books restore via `add-enchantment` (Enchantments, not StoredEnchantments) — **partial** |
+| Break drops | Block item + inventory; **no fluid drop** | Block item (`SelfItem`) + fuel stack + installed augments; tank unregistered, fluid discarded | **done** | RAM first; if the dynamo was never ticked into memory, read `DynData` from the block-entity NBT. `fluid::remove` only when the break is not cancelled |
+| Energy network | Forge energy caps | `modkit-core` IPC (routes `modkit-energy.*`) | **done** | |
 
 ---
 
@@ -60,14 +60,14 @@ Thermal: `thermal:dynamo_compression`. Ours: `pumpkin_dynamics:compression_dynam
 
 | Fuel | Thermal RF | Ours | Status |
 |---|---|---|---|
-| Block | yes | registered, GUI, persist, drops | **partial** — bottle-in-slot, same 40/20k/160 shell as Stirling |
+| Block | yes | registered, GUI, persist, drops, 4000 mB tank | **partial** — honey stand-in tank, same 40/20k/160 shell as Stirling |
 | Creosote | 20,000 / bucket | no creosote fluid | **missing** |
 | Tree oil | 100,000 | no `thermal:tree_oil` | **missing** |
 | Refined biofuel | 1,000,000 | no `thermal:refined_biofuel` | **missing** |
 | Refined fuel | 1,500,000 | no `thermal:refined_fuel` | **missing** |
 | Coolant (1.12) | water / cryotheum | 1.20 manager is `SingleFluidFuelManager` (no coolant) | **missing** / not in 1.20 |
-| Fluid tanks / ducts | yes | none | **blocked-by-platform** — no fluid-container / tank WIT |
-| Vanilla stand-in | n/a | **honey bottle 20,000 PF**, leftover glass bottle | **partial** — creosote-scale; extra bottles drop leftover glass into the world |
+| Fluid tanks / ducts | yes | **4000 mB** `pumpkin_dynamics:honey` via `modkit-core` | **partial** — tank + bottle pour (1000 mB, leftover glass). pumpkin-tech pipes insert the same tank. No Thermal creosote/oils. Break drops no fluid |
+| Vanilla stand-in | n/a | **honey bottle 20,000 PF / 1000 mB**, leftover glass bottle | **partial** — creosote-scale; extra bottles drop leftover glass into the world |
 
 ---
 
@@ -77,10 +77,10 @@ Thermal: `thermal:dynamo_magmatic`. Ours: `pumpkin_dynamics:magmatic_dynamo`.
 
 | Fuel | Thermal RF | Ours PF | Status |
 |---|---|---|---|
-| Block | yes | registered, GUI, persist, drops | **partial** — bucket-in-slot, same shell as Stirling |
-| Lava | **100,000 / 1000 mB** | **100,000 PF / lava bucket**, leftover empty bucket | **partial** — Thermal fills a tank; we consume the bucket |
+| Block | yes | registered, GUI, persist, drops, 4000 mB lava tank | **partial** — lava tank, same shell as Stirling; no pyrotheum |
+| Lava | **100,000 / 1000 mB** | **100,000 PF / 1000 mB** (100 PF/mB), leftover empty bucket | **done** — tank via `modkit-core`; bucket use / GUI pour fills 1000 mB |
 | Blazing pyrotheum | 2,000,000 / bucket | no Thermal fluid | **missing** |
-| Fluid fill from world / ducts | yes | no | **blocked-by-platform** (no fluid API) |
+| Fluid fill from world / ducts | yes | ducts **partial**; world source **missing** | **partial** — pumpkin-tech pipes insert `minecraft:lava` into the tank. No world-lava pickup |
 
 ---
 
@@ -162,9 +162,9 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 | Dynamo Output (`dynamo_output_augment`) | ×2 / ×4 / ×8 RF/t, **−15 / −25 / −30%** energy per fuel | **partial** — I only (`pumpkin_dynamics:output_augment`): **×2 PF/t** and push 160→320, **−15%** energy per fuel. Sneak-RMB to install (one of this type). Persist + drop on break. GUI title/tooltip. No II/III |
 | Dynamo Fuel Efficiency (`dynamo_fuel_augment`) | **+10 / +35 / +85%** energy per fuel | **partial** — I only (`pumpkin_dynamics:efficiency_augment`): **+10%**. Same sneak-RMB / persist / drop / GUI. Combined with output I: `value × 85/100 × 110/100` (16,000 → 14,960) |
 | Dynamo Throttle (`dynamo_throttle_augment`) | `minProcessTick = 0` (stop instead of 10% waste) | **missing** as an item; **done** as default (we already stop) | |
-| RS Control (`rs_control_augment`) | Redstone ignore / low / high | **blocked-by-platform** | No redstone-power WIT |
+| RS Control (`rs_control_augment`) | Redstone ignore / low / high | **done** as built-in (every dynamo; hopper slot 4). No augment item | Thermal default Ignore matches. High = run when powered, Low = run when unpowered |
 | Transmission Coil Ducting (side accessibility) | Insert items/fluids through coil | **blocked-by-platform** | No sided item/fluid handlers |
-| Fluid tank augment | Bigger dynamo tanks | **blocked-by-platform** | No fluid tanks |
+| Fluid tank augment | Bigger dynamo tanks | **missing** | Base Magmatic/Compression tanks are 4000 mB; no capacity augment |
 | Item / fluid filters | Filter inserts | **missing** | No pipes |
 | RF coil storage / xfer | Denied on dynamos in Thermal | n/a | |
 
@@ -175,9 +175,9 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 | Need | Host today | Notes |
 |---|---|---|
 | Custom block/item ids, placement, plugin BE ticks, pack builder, `open-gui` → screen id | Fork (`features = ["fork"]`) | Keep using; do not add more fork APIs |
-| Energy buffers / push | `modkit-energy` IPC (upstream-shaped) | Done |
-| Fluids / tanks / buckets-as-handlers | **absent** | Bucket-in-slot only |
-| Received redstone / signal strength | **absent** | |
+| Energy buffers / push | `modkit-core` IPC (routes `modkit-energy.*`) | Done |
+| Fluids / tanks / buckets-as-handlers | `modkit-core` tanks (mB, persist in library plugin) | Magmatic lava + Compression honey. Bucket = 1000 mB. Pipes insert the same tank |
+| Received redstone / signal strength | `modkit-core` `redstone::is_powered` (neighbour block states) | Recheck on tick + neighbour-update. Custom-block *output* still absent |
 | Waterlogged plugin blocks | **absent** | |
 | Sided item/fluid caps | **absent** | |
 | Item enchantments | `get-enchantments` **present**; `to-nbt` for stored_enchantments on books | Persist as DynData `enchants` list. Books restore via `add-enchantment` (not StoredEnchantments) |
@@ -191,6 +191,6 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 - **Never insert** blocks or items in the middle of the registration list. Worlds store raw numeric state ids. New dynamos **append** after Stirling + copper coil + redstone servo.
 - Stirling behaviour and numbers stay frozen.
 - New dynamos copy Stirling: 40 PF/t, 20,000 PF buffer, 160 PF/t push, hopper GUI, DynData persist, fuel drop on break, same 4-way facing.
-- Compression and Magmatic fluid handling is **bucket/bottle-in-slot** and stays **partial**.
+- Compression and Magmatic burn from a **4000 mB `modkit-core` tank**. Buckets/bottles pour 1000 mB and leave the empty container. Same PF per bucket as before (lava 100k, honey 20k). Fluid is discarded on break (Thermal).
 - Registration order: Stirling block+item, copper coil, redstone servo, then Magmatic → Compression → Numismatic → Lapidary → Gourmand → **Disenchantment**, then **output augment** → **efficiency augment**.
 - Augments are items, not blocks. Install: sneak + right-click dynamo with the augment in hand. One of each type. Do not steal a GUI slot.

@@ -12,7 +12,7 @@ pub enum Kind {
     /// Solid furnace fuel. Existing block; values frozen.
     #[default]
     Stirling,
-    /// Lava buckets (Thermal magmatic, tank-less).
+    /// Lava (Thermal magmatic; 4000 mB tank via modkit-core).
     Magmatic,
     /// Honey bottles as a creosote-scale liquid stand-in (Thermal compression).
     Compression,
@@ -164,6 +164,16 @@ impl Kind {
             _ => None,
         }
     }
+
+    /// Fluid tank (Magmatic lava, Compression honey stand-in). None for solid-fuel dynamos.
+    #[must_use]
+    pub fn tank(self) -> Option<crate::tanks::Spec> {
+        match self {
+            Kind::Magmatic => Some(crate::tanks::Spec::MAGMATIC),
+            Kind::Compression => Some(crate::tanks::Spec::COMPRESSION),
+            _ => None,
+        }
+    }
 }
 
 fn strip(item: &str) -> &str {
@@ -171,7 +181,7 @@ fn strip(item: &str) -> &str {
 }
 
 fn magmatic(id: &str) -> Option<i64> {
-    // Thermal magmatic_lava.json: 100 000 RF / 1000 mB. One bucket, no tank.
+    // Thermal magmatic_lava.json: 100 000 RF / 1000 mB. Tank holds 4000 mB.
     (id == "lava_bucket").then_some(100_000)
 }
 
@@ -271,6 +281,10 @@ mod tests {
         );
         assert_eq!(Kind::Magmatic.fuel_value("bucket"), None);
         assert_eq!(Kind::Magmatic.fuel_value("coal"), None);
+        let t = Kind::Magmatic.tank().expect("tank");
+        assert_eq!(t.fluid, pumpkin_modkit::fluid::LAVA);
+        assert_eq!(t.capacity, 4000);
+        assert_eq!(t.bucket_pf, 100_000);
     }
 
     #[test]
@@ -281,6 +295,10 @@ mod tests {
             Some("minecraft:glass_bottle")
         );
         assert_eq!(Kind::Compression.fuel_value("lava_bucket"), None);
+        let t = Kind::Compression.tank().expect("tank");
+        assert_eq!(t.fluid, crate::tanks::HONEY);
+        assert_eq!(t.bucket_pf, 20_000);
+        assert!(Kind::Stirling.tank().is_none());
     }
 
     #[test]
