@@ -171,6 +171,17 @@ impl FuelStack {
     }
 }
 
+/// Most items the fuel slot holds of `stack`. Enchanted gear and books are 1
+/// (vanilla enchanted-book max stack).
+#[must_use]
+pub fn slot_stack_limit(stack: &FuelStack) -> u8 {
+    if stack.enchants.is_empty() {
+        stack_limit(&stack.item)
+    } else {
+        1
+    }
+}
+
 /// The fuel slot.
 pub type FuelSlot = Option<FuelStack>;
 
@@ -199,13 +210,7 @@ pub fn slot_insert_stack(slot: &mut FuelSlot, stack: FuelStack) -> u8 {
     if stack.count == 0 {
         return 0;
     }
-    let limit = if stack.enchants.is_empty() {
-        stack_limit(&stack.item)
-    } else if stack.item.contains("book") {
-        64
-    } else {
-        1
-    };
+    let limit = slot_stack_limit(&stack);
     match slot {
         None => {
             let n = stack.count.min(limit);
@@ -348,6 +353,17 @@ pub struct Saved {
     pub output: bool,
     /// Efficiency augment installed.
     pub efficiency: bool,
+}
+
+/// Fuel/augments to drop on break: restored RAM wins (newer than last save);
+/// unrestored RAM is an empty stub, so disk NBT wins.
+#[must_use]
+pub fn break_drop(ram: Option<Saved>, ram_restored: bool, disk: Option<Saved>) -> Option<Saved> {
+    if ram_restored {
+        ram.or(disk)
+    } else {
+        disk.or(ram)
+    }
 }
 
 /// Saved dynamo data as JSON text.
@@ -673,16 +689,17 @@ mod tests {
     }
 
     #[test]
-    fn enchanted_books_stack_gear_does_not() {
+    fn enchanted_books_and_gear_cap_at_one() {
         let book = FuelStack {
             item: "minecraft:enchanted_book".into(),
             count: 3,
             enchants: vec![("minecraft:unbreaking".into(), 3)],
         };
+        assert_eq!(slot_stack_limit(&book), 1);
         let mut slot = None;
-        assert_eq!(slot_insert_stack(&mut slot, book.clone()), 3);
-        assert_eq!(slot_insert_stack(&mut slot, book), 3);
-        assert_eq!(slot.as_ref().map(|s| s.count), Some(6));
+        assert_eq!(slot_insert_stack(&mut slot, book.clone()), 1);
+        assert_eq!(slot_insert_stack(&mut slot, book), 0);
+        assert_eq!(slot.as_ref().map(|s| s.count), Some(1));
         let sword = FuelStack {
             item: "minecraft:diamond_sword".into(),
             count: 1,
@@ -691,5 +708,28 @@ mod tests {
         let mut gear = None;
         assert_eq!(slot_insert_stack(&mut gear, sword.clone()), 1);
         assert_eq!(slot_insert_stack(&mut gear, sword), 0);
+    }
+
+    #[test]
+    fn break_drop_prefers_disk_until_ram_is_restored() {
+        let disk = Saved {
+            pending: 16_000,
+            fuel: Some(FuelStack::plain("minecraft:coal", 4)),
+            output: true,
+            ..Saved::default()
+        };
+        let empty = Saved::default();
+        assert_eq!(
+            break_drop(Some(empty.clone()), false, Some(disk.clone())),
+            Some(disk.clone()),
+            "unrestored RAM is a stub"
+        );
+        assert_eq!(
+            break_drop(Some(empty.clone()), true, Some(disk.clone())),
+            Some(empty),
+            "restored RAM is newer than disk"
+        );
+        assert_eq!(break_drop(None, false, Some(disk.clone())), Some(disk));
+        assert_eq!(break_drop(None, false, None), None);
     }
 }

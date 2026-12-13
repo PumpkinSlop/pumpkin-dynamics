@@ -25,7 +25,7 @@ use pumpkin_plugin_api::world::{BlockFlags, BlockPos, World};
 use pumpkin_plugin_api::{
     Context, Enchantment, Ingredient, ItemStack, Plugin, PluginMetadata, Result, Screen, Server,
     ShapedRecipeBuilder, TextComponent,
-    common::{ClickType, Hand, NbtEntry, NbtTag, NbtTree},
+    common::{ClickType, GameMode, Hand, NbtEntry, NbtTag, NbtTree},
     events_wit::InteractAction,
     permissions,
 };
@@ -157,7 +157,11 @@ impl Plugin for DynamicsPlugin {
             EventPriority::Normal,
             true,
         );
-        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::Normal, true);
+        // pumpkin-core EventPriority: Highest runs first, Lowest last
+        // (`Ord` + "lower values execute first"). Protect/teams cancel at High.
+        // Lowest sees that cancellation. Dispatch currently walks registration
+        // order, but Lowest is the documented after-protection slot.
+        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::Lowest, true);
         context.register_event_handler::<InventoryClickEvent, _>(
             OnClick,
             EventPriority::High,
@@ -418,9 +422,20 @@ struct OnBreak;
 impl EventHandler<BlockBreakEvent> for OnBreak {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
         let Ok(ev) = event.get() else { return };
+        // Host fires this before its own cancel check. Protection plugins
+        // (teams, modkit protect) set cancelled at High; we run at Lowest.
+        if ev.cancelled {
+            return;
+        }
         let key = Key::new(&ev.target_world, ev.block_pos);
         let is_dynamo = dynamo_at(&ev.target_world, ev.block_pos).is_some();
+        // Unrestored RAM is an empty stub from track(); load DynData first so
+        // that stub cannot skip or overwrite the real fuel/augments.
+        restore_saved(&ev.target_world, ev.block_pos, &key);
         let nbt = ev.target_world.get_block_entity_nbt(ev.block_pos);
+        let disk = nbt
+            .and_then(|b| crate::nbt::read_dyn_data(&b))
+            .and_then(|t| fuel::load_json(&t));
         let removed = STATE.with(|s| s.borrow_mut().dynamos.remove(&key));
         if removed.is_some() || is_dynamo {
             energy::remove(ev.target_world, epos(ev.block_pos));
@@ -428,21 +443,16 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
         if !ev.should_drop {
             return;
         }
-        // RAM first (newer than the last periodic save). If the dynamo was never
-        // ticked into memory, fall back to the block-entity NBT.
-        let saved = removed
-            .map(|d| fuel::Saved {
-                pending: d.pending,
-                stored: 0,
-                burn_total: d.burn_total,
-                fuel: d.slot,
-                output: d.augments.output,
-                efficiency: d.augments.efficiency,
-            })
-            .or_else(|| {
-                nbt.and_then(|b| crate::nbt::read_dyn_data(&b))
-                    .and_then(|t| fuel::load_json(&t))
-            });
+        let ram = removed.as_ref().map(|d| fuel::Saved {
+            pending: d.pending,
+            stored: 0,
+            burn_total: d.burn_total,
+            fuel: d.slot.clone(),
+            output: d.augments.output,
+            efficiency: d.augments.efficiency,
+        });
+        let restored = removed.as_ref().is_some_and(|d| d.restored);
+        let saved = fuel::break_drop(ram, restored, disk);
         let Some(saved) = saved else { return };
         let Ok(ev) = event.get() else { return };
         let at = (
@@ -1164,12 +1174,14 @@ async fn try_install_augment(
     if !installed {
         return false;
     }
-    let have = held.get_count().await;
-    if have <= 1 {
-        player.set_item_in_hand(hand, None).await;
-    } else {
-        held.set_count(have - 1).await;
-        player.set_item_in_hand(hand, Some(held)).await;
+    if augments::consume_item(player.get_gamemode() == GameMode::Creative) {
+        let have = held.get_count().await;
+        if have <= 1 {
+            player.set_item_in_hand(hand, None).await;
+        } else {
+            held.set_count(have - 1).await;
+            player.set_item_in_hand(hand, Some(held)).await;
+        }
     }
     let augs = augs_of(&key);
     ensure_buffer(player.get_world(), pos, augs);
@@ -1178,6 +1190,7 @@ async fn try_install_augment(
 }
 
 fn persist(world: &World, pos: BlockPos, kind: Kind, key: &Key) {
+    restore_saved(world, pos, key);
     let stored = energy::get_at(&energy::world_id(world), epos(pos)).map_or(0, |b| b.stored);
     let saved = STATE.with(|s| {
         s.borrow().dynamos.get(key).map(|d| fuel::Saved {

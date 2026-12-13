@@ -103,6 +103,12 @@ impl Kind {
     pub const EXTRA: [Kind; 2] = [Kind::Output, Kind::Efficiency];
 }
 
+/// Creative does not consume the augment item on install.
+#[must_use]
+pub fn consume_item(creative: bool) -> bool {
+    !creative
+}
+
 /// Tries to install `kind` onto `have`. `false` if that type is already there.
 #[must_use]
 pub fn install(have: &mut Installed, kind: Kind) -> bool {
@@ -147,6 +153,12 @@ mod tests {
             a.title("Stirling Dynamo"),
             "Stirling Dynamo · Out×2 Eff+10%"
         );
+    }
+
+    #[test]
+    fn creative_keeps_the_item() {
+        assert!(!consume_item(true));
+        assert!(consume_item(false));
     }
 
     #[test]

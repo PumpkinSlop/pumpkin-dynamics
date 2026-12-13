@@ -12,8 +12,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Git HTTPS for private PumpkinSlop deps
-        run: git config --global url."https://x-access-token:${{ github.token }}@github.com/".insteadOf "https://github.com/"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
@@ -21,7 +19,25 @@ jobs:
           components: rustfmt, clippy
       - name: fmt
         run: cargo fmt --all -- --check
+      - name: Auth private git deps
+        id: deps
+        env:
+          MODKIT_TOKEN: ${{ secrets.MODKIT_TOKEN }}
+        run: |
+          if [ -z "$MODKIT_TOKEN" ]; then
+            echo "MODKIT_TOKEN missing; skip test/clippy (private PumpkinSlop git deps)"
+            echo "have_token=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config --global url."https://x-access-token:${MODKIT_TOKEN}@github.com/".insteadOf "https://github.com/"
+          echo "have_token=true" >> "$GITHUB_OUTPUT"
       - name: test
+        if: steps.deps.outputs.have_token == 'true'
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: cargo test
       - name: clippy wasm32-wasip3
+        if: steps.deps.outputs.have_token == 'true'
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: cargo clippy --target wasm32-wasip3 --all-targets -- -D warnings
