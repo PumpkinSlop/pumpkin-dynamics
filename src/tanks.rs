@@ -65,6 +65,12 @@ pub struct Pour {
     pub drop: Option<String>,
 }
 
+/// True when an insert/simulate result is a full bucket.
+#[must_use]
+pub fn is_full_bucket(amount: i64) -> bool {
+    amount == BUCKET_MB
+}
+
 /// If the slot holds a fill container and `room_mb` ≥ 1000, consume one and leave
 /// the empty container (or drop it when more fill remains).
 pub fn pour_container(
@@ -97,6 +103,49 @@ pub fn pour_container(
     Pour {
         accepted: true,
         drop: leftover,
+    }
+}
+
+/// Consume one fill container only if simulate and insert both accept exactly
+/// [`BUCKET_MB`]. A partial real insert is extracted back and the slot restored.
+///
+/// `room` is not enough: a tank can have space but reject the dynamo's fluid
+/// (wrong fluid already stored). Callers must simulate the insert.
+pub fn commit_bucket(
+    slot: &mut FuelSlot,
+    is_fill: impl Fn(&str) -> bool,
+    leftover_of: impl Fn(&str) -> Option<&'static str>,
+    simulate: impl FnOnce() -> Result<i64, String>,
+    insert: impl FnOnce() -> Result<i64, String>,
+    extract_partial: impl FnOnce(i64),
+) -> Pour {
+    let Some(have) = slot.as_ref() else {
+        return Pour::default();
+    };
+    if !is_fill(&have.item) {
+        return Pour::default();
+    }
+    match simulate() {
+        Ok(n) if is_full_bucket(n) => {}
+        _ => return Pour::default(),
+    }
+    let before = slot.clone();
+    let pour = pour_container(slot, BUCKET_MB, is_fill, leftover_of);
+    if !pour.accepted {
+        *slot = before;
+        return Pour::default();
+    }
+    match insert() {
+        Ok(n) if is_full_bucket(n) => pour,
+        Ok(n) if n > 0 => {
+            extract_partial(n);
+            *slot = before;
+            Pour::default()
+        }
+        _ => {
+            *slot = before;
+            Pour::default()
+        }
     }
 }
 
@@ -187,5 +236,102 @@ mod tests {
         assert_eq!(mb_for_pf(0, 100), 0);
         assert_eq!(apply_extracted(2, 20, |v| v), 40);
         assert_eq!(apply_extracted(1, 100, |v| v * 85 / 100), 85);
+        assert!(is_full_bucket(BUCKET_MB));
+        assert!(!is_full_bucket(999));
+        assert!(!is_full_bucket(0));
+    }
+
+    #[test]
+    fn commit_skips_when_tank_holds_other_fluid() {
+        let mut tank = pumpkin_modkit::fluid::Tank::new(CAPACITY_MB);
+        assert_eq!(tank.insert(HONEY, 1000), 1000);
+        assert_eq!(tank.room(), 3000);
+        assert_eq!(tank.accepts(Spec::MAGMATIC.fluid, BUCKET_MB), 0);
+        let tank = std::cell::RefCell::new(tank);
+        let lava = Spec::MAGMATIC.fluid;
+        let mut slot = Some(FuelStack::plain("minecraft:lava_bucket", 1));
+        let r = commit_bucket(
+            &mut slot,
+            |i| Spec::MAGMATIC.is_fill_item(i),
+            |_| Some("minecraft:bucket"),
+            || Ok(tank.borrow().accepts(lava, BUCKET_MB)),
+            || Ok(tank.borrow_mut().insert(lava, BUCKET_MB)),
+            |n| {
+                let _ = tank.borrow_mut().extract(Some(lava), n);
+            },
+        );
+        assert!(!r.accepted);
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:lava_bucket", 1)));
+        assert_eq!(tank.borrow().amount, 1000);
+        assert_eq!(tank.borrow().fluid, HONEY);
+    }
+
+    #[test]
+    fn commit_pours_when_simulate_and_insert_are_full() {
+        let tank = std::cell::RefCell::new(pumpkin_modkit::fluid::Tank::new(CAPACITY_MB));
+        let lava = Spec::MAGMATIC.fluid;
+        let mut slot = Some(FuelStack::plain("minecraft:lava_bucket", 1));
+        let r = commit_bucket(
+            &mut slot,
+            |i| Spec::MAGMATIC.is_fill_item(i),
+            |_| Some("minecraft:bucket"),
+            || Ok(tank.borrow().accepts(lava, BUCKET_MB)),
+            || Ok(tank.borrow_mut().insert(lava, BUCKET_MB)),
+            |n| {
+                let _ = tank.borrow_mut().extract(Some(lava), n);
+            },
+        );
+        assert!(r.accepted);
+        assert_eq!(r.drop, None);
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:bucket", 1)));
+        assert_eq!(tank.borrow().amount, BUCKET_MB);
+        assert_eq!(tank.borrow().fluid, Spec::MAGMATIC.fluid);
+    }
+
+    #[test]
+    fn commit_restores_slot_on_partial_insert() {
+        let mut slot = Some(FuelStack::plain("minecraft:lava_bucket", 1));
+        let extracted = std::cell::Cell::new(0);
+        let r = commit_bucket(
+            &mut slot,
+            |i| Spec::MAGMATIC.is_fill_item(i),
+            |_| Some("minecraft:bucket"),
+            || Ok(BUCKET_MB),
+            || Ok(400),
+            |n| extracted.set(n),
+        );
+        assert!(!r.accepted);
+        assert_eq!(extracted.get(), 400);
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:lava_bucket", 1)));
+    }
+
+    #[test]
+    fn commit_restores_slot_on_insert_error() {
+        let mut slot = Some(FuelStack::plain("minecraft:honey_bottle", 2));
+        let r = commit_bucket(
+            &mut slot,
+            |i| Spec::COMPRESSION.is_fill_item(i),
+            |_| Some("minecraft:glass_bottle"),
+            || Ok(BUCKET_MB),
+            || Err("no core".into()),
+            |_| panic!("no extract on insert error"),
+        );
+        assert!(!r.accepted);
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:honey_bottle", 2)));
+    }
+
+    #[test]
+    fn commit_skips_on_simulate_error() {
+        let mut slot = Some(FuelStack::plain("minecraft:lava_bucket", 1));
+        let r = commit_bucket(
+            &mut slot,
+            |i| Spec::MAGMATIC.is_fill_item(i),
+            |_| Some("minecraft:bucket"),
+            || Err("missing plugin".into()),
+            || panic!("no insert"),
+            |_| panic!("no extract"),
+        );
+        assert!(!r.accepted);
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:lava_bucket", 1)));
     }
 }
