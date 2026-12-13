@@ -23,12 +23,17 @@ use pumpkin_plugin_api::plugin_block_entity;
 use pumpkin_plugin_api::resource_pack;
 use pumpkin_plugin_api::world::{BlockFlags, BlockPos, World};
 use pumpkin_plugin_api::{
-    Context, Ingredient, ItemStack, Plugin, PluginMetadata, Result, Screen, Server,
-    ShapedRecipeBuilder, TextComponent, common::ClickType, events_wit::InteractAction, permissions,
+    Context, Enchantment, Ingredient, ItemStack, Plugin, PluginMetadata, Result, Screen, Server,
+    ShapedRecipeBuilder, TextComponent,
+    common::{ClickType, GameMode, Hand, NbtEntry, NbtTag, NbtTree},
+    events_wit::InteractAction,
+    permissions,
 };
 
+use crate::augments;
 use crate::content;
 use crate::fuel;
+use crate::fuel::FuelStack;
 use crate::kinds::Kind;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -69,6 +74,8 @@ struct Dynamo {
     saved: Option<fuel::Saved>,
     /// What the open screens last showed.
     ui_last: Option<View>,
+    /// Installed augments.
+    augments: augments::Installed,
 }
 
 /// Everything the screen shows.
@@ -79,6 +86,7 @@ struct View {
     burn_total: i64,
     stored: i64,
     slot: fuel::FuelSlot,
+    augments: augments::Installed,
 }
 
 /// An open dynamo screen.
@@ -116,7 +124,8 @@ impl Plugin for DynamicsPlugin {
             name: content::NAMESPACE.into(),
             version: crate::VERSION.into(),
             authors: vec!["PumpkinSlop".into()],
-            description: "Pumpkin Dynamics: Thermal-style dynamos (Stirling plus Magmatic, Compression, Numismatic, Lapidary, Gourmand).".into(),
+            description: "Pumpkin Dynamics: Thermal-style dynamos and sneak-install augments."
+                .into(),
             dependencies: vec![pumpkin_modkit::energy::PLUGIN_ID.into()],
             permissions: vec![
                 permissions::FS_READ_DATA.into(),
@@ -148,7 +157,11 @@ impl Plugin for DynamicsPlugin {
             EventPriority::Normal,
             true,
         );
-        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::Normal, true);
+        // pumpkin-core EventPriority: Highest runs first, Lowest last
+        // (`Ord` + "lower values execute first"). Protect/teams cancel at High.
+        // Lowest sees that cancellation. Dispatch currently walks registration
+        // order, but Lowest is the documented after-protection slot.
+        context.register_event_handler::<BlockBreakEvent, _>(OnBreak, EventPriority::Lowest, true);
         context.register_event_handler::<InventoryClickEvent, _>(
             OnClick,
             EventPriority::High,
@@ -287,6 +300,14 @@ fn register_content() -> Result<()> {
     for kind in Kind::EXTRA {
         register_dynamo(kind)?;
     }
+    for kind in augments::Kind::EXTRA {
+        item_content::register_item(&ItemDefinition {
+            key: kind.key().into(),
+            components: vec![],
+            max_stack_size: None,
+        })
+        .map_err(|e| format!("item {}: {e}", kind.key()))?;
+    }
     Ok(())
 }
 
@@ -336,12 +357,22 @@ fn epos(pos: BlockPos) -> pumpkin_modkit::chunk::BlockPos {
     pumpkin_modkit::chunk::BlockPos::new(pos.x, pos.y, pos.z)
 }
 
-fn ensure_buffer(world: World, pos: BlockPos) {
+fn ensure_buffer(world: World, pos: BlockPos, augs: augments::Installed) {
     let _ = energy::create(
         world,
         epos(pos),
-        Buffer::new(fuel::BUFFER, fuel::GEN_PER_TICK, fuel::MAX_PUSH),
+        Buffer::new(fuel::BUFFER, augs.gen_rate(), augs.push_rate()),
     );
+}
+
+fn augs_of(key: &Key) -> augments::Installed {
+    STATE.with(|s| {
+        s.borrow()
+            .dynamos
+            .get(key)
+            .map(|d| d.augments)
+            .unwrap_or_default()
+    })
 }
 
 fn track(world: &World, pos: BlockPos, kind: Kind) {
@@ -378,7 +409,11 @@ impl EventHandler<BlockPlaceEvent> for OnPlace {
             }
         });
         if let Ok(ev) = event.get() {
-            ensure_buffer(ev.target_world, ev.block_pos);
+            ensure_buffer(
+                ev.target_world,
+                ev.block_pos,
+                augments::Installed::default(),
+            );
         }
     }
 }
@@ -387,27 +422,62 @@ struct OnBreak;
 impl EventHandler<BlockBreakEvent> for OnBreak {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
         let Ok(ev) = event.get() else { return };
+        // Host fires this before its own cancel check. Protection plugins
+        // (teams, modkit protect) set cancelled at High; we run at Lowest.
+        if ev.cancelled {
+            return;
+        }
         let key = Key::new(&ev.target_world, ev.block_pos);
+        let is_dynamo = dynamo_at(&ev.target_world, ev.block_pos).is_some();
+        // Unrestored RAM is an empty stub from track(); load DynData first so
+        // that stub cannot skip or overwrite the real fuel/augments.
+        restore_saved(&ev.target_world, ev.block_pos, &key);
+        let nbt = ev.target_world.get_block_entity_nbt(ev.block_pos);
+        let disk = nbt
+            .and_then(|b| crate::nbt::read_dyn_data(&b))
+            .and_then(|t| fuel::load_json(&t));
         let removed = STATE.with(|s| s.borrow_mut().dynamos.remove(&key));
-        if removed.is_some() || dynamo_at(&ev.target_world, ev.block_pos).is_some() {
+        if removed.is_some() || is_dynamo {
             energy::remove(ev.target_world, epos(ev.block_pos));
         }
-        // The fuel in the slot drops with the block.
-        if let Some(Dynamo {
-            slot: Some((item, count)),
-            ..
-        }) = removed
-            && ev.should_drop
-            && let Ok(ev) = event.get()
-        {
-            let at = (
-                f64::from(ev.block_pos.x) + 0.5,
-                f64::from(ev.block_pos.y) + 0.5,
-                f64::from(ev.block_pos.z) + 0.5,
-            );
+        if !ev.should_drop {
+            return;
+        }
+        let ram = removed.as_ref().map(|d| fuel::Saved {
+            pending: d.pending,
+            stored: 0,
+            burn_total: d.burn_total,
+            fuel: d.slot.clone(),
+            output: d.augments.output,
+            efficiency: d.augments.efficiency,
+        });
+        let restored = removed.as_ref().is_some_and(|d| d.restored);
+        let saved = fuel::break_drop(ram, restored, disk);
+        let Some(saved) = saved else { return };
+        let Ok(ev) = event.get() else { return };
+        let at = (
+            f64::from(ev.block_pos.x) + 0.5,
+            f64::from(ev.block_pos.y) + 0.5,
+            f64::from(ev.block_pos.z) + 0.5,
+        );
+        if let Some(fuel) = saved.fuel {
+            let stack = to_item_stack(&fuel).await;
+            let _ = ev.target_world.drop_item_naturally(at, stack).await;
+        }
+        let installed = augments::Installed {
+            output: saved.output,
+            efficiency: saved.efficiency,
+        };
+        if installed.output {
             let _ = ev
                 .target_world
-                .drop_item_naturally(at, ItemStack::new(&item, count))
+                .drop_item_naturally(at, ItemStack::new(content::OUTPUT_AUGMENT, 1))
+                .await;
+        }
+        if installed.efficiency {
+            let _ = ev
+                .target_world
+                .drop_item_naturally(at, ItemStack::new(content::EFFICIENCY_AUGMENT, 1))
                 .await;
         }
     }
@@ -422,8 +492,15 @@ struct OnInteract;
 impl EventHandler<PlayerInteractEvent> for OnInteract {
     async fn handle(&self, _server: Server, event: EventRef<'_, PlayerInteractEvent>) {
         let Ok(ev) = event.get() else { return };
-        // Sneaking lets the click through, so a block in hand is placed against the dynamo.
-        if ev.action != InteractAction::RightClickBlock || ev.player.is_sneaking() {
+        if ev.action != InteractAction::RightClickBlock {
+            return;
+        }
+        // Sneak + augment: install. Sneak + anything else: let the click through
+        // so a block in hand is placed against the dynamo.
+        if ev.player.is_sneaking() {
+            if try_install_augment(&ev.player, &ev.target_world, ev.clicked_pos, ev.hand).await {
+                let _ = event.update(|e| e.cancelled = true);
+            }
             return;
         }
         let Some(pos) = ev.clicked_pos else { return };
@@ -464,7 +541,15 @@ fn should_open(player: &Player, key: &Key) -> bool {
 const OPEN_DEDUPE: std::time::Duration = std::time::Duration::from_millis(400);
 
 async fn open_screen(player: &Player, key: Key, pos: BlockPos, kind: Kind) {
-    let gui = Gui::new(Screen::Hopper, TextComponent::text(kind.title()));
+    let augs = STATE.with(|s| {
+        s.borrow()
+            .dynamos
+            .get(&key)
+            .map(|d| d.augments)
+            .unwrap_or_default()
+    });
+    let title = augs.title(kind.title());
+    let gui = Gui::new(Screen::Hopper, TextComponent::text(&title));
     // Every click is handled in OnClick (cancelled and applied by hand).
     gui.set_allow_grab_items(true).await;
     gui.set_allow_put_items(true).await;
@@ -495,6 +580,7 @@ fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
                 burn_total: 0,
                 stored,
                 slot: None,
+                augments: augments::Installed::default(),
             },
             |d| View {
                 kind: d.kind,
@@ -502,6 +588,7 @@ fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
                 burn_total: d.burn_total,
                 stored,
                 slot: d.slot.clone(),
+                augments: d.augments,
             },
         )
     })
@@ -511,8 +598,9 @@ fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
 async fn render(inv: &Inventory, v: &View) {
     let full = v.stored >= fuel::BUFFER;
     let burning = v.pending > 0;
+    let rate = v.augments.gen_rate();
     let generating = if burning && !full {
-        fuel::GEN_PER_TICK.min(v.pending)
+        rate.min(v.pending)
     } else {
         0
     };
@@ -531,7 +619,7 @@ async fn render(inv: &Inventory, v: &View) {
     let gen_icon = Icon::new("minecraft:redstone")
         .name(gen_name)
         .lore(gen_state)
-        .lore(format!("Burns {} PF/t while fueled", fuel::GEN_PER_TICK));
+        .lore(format!("Burns {rate} PF/t while fueled"));
 
     let pct = fuel::burn_percent(v.pending, v.burn_total);
     let burn_icon = if burning {
@@ -540,7 +628,7 @@ async fn render(inv: &Inventory, v: &View) {
             .lore(fuel::bar(pct, 100, 20))
             .lore(format!(
                 "{}s left on this item",
-                v.pending / fuel::GEN_PER_TICK / 20
+                v.pending / rate.max(1) / 20
             ))
     } else {
         Icon::new("minecraft:gunpowder")
@@ -557,16 +645,21 @@ async fn render(inv: &Inventory, v: &View) {
         .lore(fuel::bar(v.stored, fuel::BUFFER, 20))
         .lore(format!("{}% full", v.stored * 100 / fuel::BUFFER));
 
-    let out_icon = Icon::new("minecraft:hopper")
-        .name(format!("Pushes up to {} PF/t", fuel::MAX_PUSH))
+    let extra = v.augments.label();
+    let mut out = Icon::new("minecraft:hopper")
+        .name(format!("Pushes up to {} PF/t", v.augments.push_rate()))
         .lore("Out of the back, then to any other neighbour")
         .lore(v.kind.fuel_hint());
+    if !extra.is_empty() {
+        out = out.lore(format!("Augments: {extra} (sneak-use to install)"));
+    }
+    let out_icon = out;
 
     inv.set_item(0, Some(gen_icon.to_stack().await)).await;
     inv.set_item(1, Some(burn_icon.to_stack().await)).await;
     match &v.slot {
-        Some((item, count)) => {
-            inv.set_item(FUEL_SLOT as u32, Some(ItemStack::new(item, *count)))
+        Some(fuel) => {
+            inv.set_item(FUEL_SLOT as u32, Some(to_item_stack(fuel).await))
                 .await;
         }
         None => inv.set_item(FUEL_SLOT as u32, None).await,
@@ -593,6 +686,8 @@ fn restore_saved(world: &World, pos: BlockPos, key: &Key) {
                 d.burn_total = sv.burn_total;
                 d.slot = sv.fuel.clone();
                 d.energy_to_give = sv.stored;
+                d.augments.output = sv.output;
+                d.augments.efficiency = sv.efficiency;
                 d.saved = Some(sv);
             }
         }
@@ -662,6 +757,7 @@ impl EventHandler<InventoryClickEvent> for OnClick {
         } else if let Some(item) = non_empty(ev.clicked_item).await {
             shift_in(&ev.player, &key, kind, ev.slot - TOP_SLOTS, item).await;
         }
+        persist(&world, pos, kind, &key);
         refresh_session(&ev.player, skey, &key, pos).await;
         ev.player.get_inventory().sync();
     }
@@ -697,40 +793,48 @@ async fn click_fuel_slot(
     let right = matches!(click, ClickType::Right);
     match click {
         ClickType::ShiftLeft | ClickType::ShiftRight => {
-            let Some((item, count)) = slot else { return };
-            let left = inv.give_item(ItemStack::new(&item, count), false).await;
+            let Some(fuel) = slot else { return };
+            let left = inv.give_item(to_item_stack(&fuel).await, false).await;
             let left = match left {
                 Some(rest) => rest.get_count().await,
                 None => 0,
             };
-            set_slot(key, (left > 0).then_some((item, left)));
+            set_slot(
+                key,
+                (left > 0).then_some(FuelStack {
+                    count: left,
+                    ..fuel
+                }),
+            );
         }
         ClickType::Left | ClickType::Right => match cursor {
             None => {
-                let Some((_, count)) = slot else { return };
-                let take = if right { count.div_ceil(2) } else { count };
+                let Some(fuel) = slot else { return };
+                let take = if right {
+                    fuel.count.div_ceil(2)
+                } else {
+                    fuel.count
+                };
                 let taken = STATE.with(|s| {
                     s.borrow_mut()
                         .dynamos
                         .get_mut(key)
                         .and_then(|d| fuel::slot_take(&mut d.slot, take))
                 });
-                if let Some((item, n)) = taken {
-                    inv.set_cursor_item(Some(ItemStack::new(&item, n))).await;
+                if let Some(taken) = taken {
+                    inv.set_cursor_item(Some(to_item_stack(&taken).await)).await;
                 }
             }
             Some(held) => {
-                let name = fuel::normalize(&held.get_registry_key().await);
-                if kind.fuel_value(&name).is_none() {
+                let mut incoming = from_item_stack(&held).await;
+                if kind.fuel_value_of(&incoming).is_none() {
                     return;
                 }
-                let have = held.get_count().await;
-                let amount = if right { 1 } else { have };
+                let have = incoming.count;
+                incoming.count = if right { 1 } else { have };
                 let put = STATE.with(|s| {
                     s.borrow_mut().dynamos.get_mut(key).map_or(0, |d| {
-                        fuel::slot_insert_if(&mut d.slot, &name, amount, |i| {
-                            kind.fuel_value(i).is_some()
-                        })
+                        fuel::slot_insert_stack(&mut d.slot, incoming.clone())
                     })
                 });
                 if put > 0 {
@@ -742,14 +846,18 @@ async fn click_fuel_slot(
                         inv.set_cursor_item(Some(held)).await;
                     }
                 } else if !right
-                    && let Some((old, old_count)) = slot
-                    && old != name
-                    && have <= fuel::stack_limit(&name)
+                    && let Some(old) = slot
+                    && (old.item != incoming.item || old.enchants != incoming.enchants)
+                    && have <= fuel::stack_limit(&incoming.item)
                 {
-                    // A different fuel: swap it with the cursor.
-                    set_slot(key, Some((name, have)));
-                    inv.set_cursor_item(Some(ItemStack::new(&old, old_count)))
-                        .await;
+                    set_slot(
+                        key,
+                        Some(FuelStack {
+                            count: have,
+                            ..incoming
+                        }),
+                    );
+                    inv.set_cursor_item(Some(to_item_stack(&old).await)).await;
                 }
             }
         },
@@ -770,12 +878,16 @@ fn set_slot(key: &Key, slot: fuel::FuelSlot) {
 async fn shift_in(player: &Player, key: &Key, kind: Kind, rel: i16, item: ItemStack) {
     let inv = player.get_inventory();
     let storage_index = if rel < 27 { rel + 9 } else { rel - 27 };
-    let name = fuel::normalize(&item.get_registry_key().await);
-    let have = item.get_count().await;
+    let incoming = from_item_stack(&item).await;
+    if kind.fuel_value_of(&incoming).is_none() {
+        return;
+    }
+    let have = incoming.count;
     let put = STATE.with(|s| {
-        s.borrow_mut().dynamos.get_mut(key).map_or(0, |d| {
-            fuel::slot_insert_if(&mut d.slot, &name, have, |i| kind.fuel_value(i).is_some())
-        })
+        s.borrow_mut()
+            .dynamos
+            .get_mut(key)
+            .map_or(0, |d| fuel::slot_insert_stack(&mut d.slot, incoming))
     });
     if put == 0 {
         return;
@@ -824,16 +936,20 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let key = Key::new(&ev.target_world, pos);
         track(&ev.target_world, pos, kind);
         let world = || event.get().ok().map(|e| e.target_world);
+        restore_saved(&ev.target_world, pos, &key);
+        let augs = augs_of(&key);
+        if let Some(w) = world() {
+            ensure_buffer(w, pos, augs);
+        }
         let buffer = match world().and_then(|w| energy::get(w, epos(pos))) {
             Some(b) => b,
             None => {
                 if let Some(w) = world() {
-                    ensure_buffer(w, pos);
+                    ensure_buffer(w, pos, augs);
                 }
-                Buffer::new(fuel::BUFFER, fuel::GEN_PER_TICK, fuel::MAX_PUSH)
+                Buffer::new(fuel::BUFFER, augs.gen_rate(), augs.push_rate())
             }
         };
-        restore_saved(&ev.target_world, pos, &key);
         let to_give = STATE.with(|s| {
             s.borrow_mut()
                 .dynamos
@@ -842,7 +958,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         });
         if to_give > 0 {
             if let Some(w) = world() {
-                ensure_buffer(w, pos);
+                ensure_buffer(w, pos, augs);
             }
             // set_storage's rates would cap this; refill in max-insert steps.
             let mut left = to_give;
@@ -865,8 +981,8 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                     &mut d.burn_total,
                     &mut d.slot,
                     buffer.room(),
-                    |item| kind.fuel_value(item),
-                    |item| kind.leftover(item).map(str::to_owned),
+                    |stack| kind.fuel_value_of(stack).map(|v| augs.apply_fuel(v)),
+                    |stack| kind.leftover(&stack.item).map(str::to_owned),
                 )
                 .drop
             })
@@ -883,7 +999,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                 .await;
         }
         let pending = STATE.with(|s| s.borrow().dynamos.get(&key).map_or(0, |d| d.pending));
-        let made = fuel::generate(pending, buffer.room());
+        let made = fuel::generate_at(pending, buffer.room(), augs.gen_rate());
         let made = if made > 0 {
             world().map_or(0, |w| energy::give(w, epos(pos), made))
         } else {
@@ -909,7 +1025,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             world,
             epos(pos),
             Some(content::output_offset(facing)),
-            fuel::MAX_PUSH,
+            augs.push_rate(),
             |p| {
                 is_dynamo(BlockPos {
                     x: p.x,
@@ -928,6 +1044,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
                 burn_total: d.burn_total,
                 stored: stored_now,
                 slot: d.slot.clone(),
+                augments: d.augments,
             })
         });
         let Some(view) = view else { return };
@@ -936,6 +1053,8 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             stored: view.stored,
             burn_total: view.burn_total,
             fuel: view.slot.clone(),
+            output: view.augments.output,
+            efficiency: view.augments.efficiency,
         };
         let save = STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -1023,6 +1142,296 @@ impl EventHandler<PlayerJoinEvent> for OnJoin {
         })
         .await;
     }
+}
+
+async fn try_install_augment(
+    player: &Player,
+    world: &World,
+    pos: Option<BlockPos>,
+    hand: Hand,
+) -> bool {
+    let Some(pos) = pos else { return false };
+    let Some((kind, _, _)) = dynamo_at(world, pos) else {
+        return false;
+    };
+    let Some(held) = player.get_item_in_hand(hand) else {
+        return false;
+    };
+    let name = fuel::normalize(&held.get_registry_key().await);
+    let Some(akind) = augments::Kind::from_key(&name) else {
+        return false;
+    };
+    let _ = world.set_plugin_block_entity(pos, kind.key());
+    track(world, pos, kind);
+    let key = Key::new(world, pos);
+    restore_saved(world, pos, &key);
+    let installed = STATE.with(|s| {
+        s.borrow_mut()
+            .dynamos
+            .get_mut(&key)
+            .is_some_and(|d| augments::install(&mut d.augments, akind))
+    });
+    if !installed {
+        return false;
+    }
+    if augments::consume_item(player.get_gamemode() == GameMode::Creative) {
+        let have = held.get_count().await;
+        if have <= 1 {
+            player.set_item_in_hand(hand, None).await;
+        } else {
+            held.set_count(have - 1).await;
+            player.set_item_in_hand(hand, Some(held)).await;
+        }
+    }
+    let augs = augs_of(&key);
+    ensure_buffer(player.get_world(), pos, augs);
+    persist(world, pos, kind, &key);
+    true
+}
+
+fn persist(world: &World, pos: BlockPos, kind: Kind, key: &Key) {
+    restore_saved(world, pos, key);
+    let stored = energy::get_at(&energy::world_id(world), epos(pos)).map_or(0, |b| b.stored);
+    let saved = STATE.with(|s| {
+        s.borrow().dynamos.get(key).map(|d| fuel::Saved {
+            pending: d.pending,
+            stored,
+            burn_total: d.burn_total,
+            fuel: d.slot.clone(),
+            output: d.augments.output,
+            efficiency: d.augments.efficiency,
+        })
+    });
+    let Some(saved) = saved else { return };
+    STATE.with(|s| {
+        if let Some(d) = s.borrow_mut().dynamos.get_mut(key) {
+            d.saved = Some(saved.clone());
+            d.since_save = 0;
+        }
+    });
+    let bytes = crate::nbt::write_be(kind.key(), &fuel::save_json(&saved));
+    let _ = world.set_block_entity_nbt(pos, &bytes);
+}
+
+async fn to_item_stack(fuel: &FuelStack) -> ItemStack {
+    let stack = ItemStack::new(&fuel.item, fuel.count);
+    for (id, level) in &fuel.enchants {
+        if let Some(enc) = enchant_from_id(id) {
+            stack.add_enchantment(enc, *level).await;
+        }
+    }
+    stack
+}
+
+async fn from_item_stack(item: &ItemStack) -> FuelStack {
+    let name = fuel::normalize(&item.get_registry_key().await);
+    let count = item.get_count().await;
+    let mut enchants = Vec::new();
+    for ev in item.get_enchantments().await {
+        enchants.push((enchant_id(ev.enchantment), ev.level));
+    }
+    if enchants.is_empty()
+        && let Ok(Some(tree)) = item.to_nbt().await
+    {
+        enchants = enchants_from_nbt(&tree);
+    }
+    FuelStack {
+        item: name,
+        count,
+        enchants,
+    }
+}
+
+fn enchant_id(e: Enchantment) -> String {
+    let name = match e {
+        Enchantment::AquaAffinity => "aqua_affinity",
+        Enchantment::BaneOfArthropods => "bane_of_arthropods",
+        Enchantment::BindingCurse => "binding_curse",
+        Enchantment::BlastProtection => "blast_protection",
+        Enchantment::Breach => "breach",
+        Enchantment::Channeling => "channeling",
+        Enchantment::Density => "density",
+        Enchantment::DepthStrider => "depth_strider",
+        Enchantment::Efficiency => "efficiency",
+        Enchantment::FeatherFalling => "feather_falling",
+        Enchantment::FireAspect => "fire_aspect",
+        Enchantment::FireProtection => "fire_protection",
+        Enchantment::Flame => "flame",
+        Enchantment::Fortune => "fortune",
+        Enchantment::FrostWalker => "frost_walker",
+        Enchantment::Impaling => "impaling",
+        Enchantment::Infinity => "infinity",
+        Enchantment::Knockback => "knockback",
+        Enchantment::Looting => "looting",
+        Enchantment::Loyalty => "loyalty",
+        Enchantment::LuckOfTheSea => "luck_of_the_sea",
+        Enchantment::Lunge => "lunge",
+        Enchantment::Lure => "lure",
+        Enchantment::Mending => "mending",
+        Enchantment::Multishot => "multishot",
+        Enchantment::Piercing => "piercing",
+        Enchantment::Power => "power",
+        Enchantment::ProjectileProtection => "projectile_protection",
+        Enchantment::Protection => "protection",
+        Enchantment::Punch => "punch",
+        Enchantment::QuickCharge => "quick_charge",
+        Enchantment::Respiration => "respiration",
+        Enchantment::Riptide => "riptide",
+        Enchantment::Sharpness => "sharpness",
+        Enchantment::SilkTouch => "silk_touch",
+        Enchantment::Smite => "smite",
+        Enchantment::SoulSpeed => "soul_speed",
+        Enchantment::SweepingEdge => "sweeping_edge",
+        Enchantment::SwiftSneak => "swift_sneak",
+        Enchantment::Thorns => "thorns",
+        Enchantment::Unbreaking => "unbreaking",
+        Enchantment::VanishingCurse => "vanishing_curse",
+        Enchantment::WindBurst => "wind_burst",
+    };
+    format!("minecraft:{name}")
+}
+
+fn enchant_from_id(id: &str) -> Option<Enchantment> {
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    Some(match id {
+        "aqua_affinity" => Enchantment::AquaAffinity,
+        "bane_of_arthropods" => Enchantment::BaneOfArthropods,
+        "binding_curse" => Enchantment::BindingCurse,
+        "blast_protection" => Enchantment::BlastProtection,
+        "breach" => Enchantment::Breach,
+        "channeling" => Enchantment::Channeling,
+        "density" => Enchantment::Density,
+        "depth_strider" => Enchantment::DepthStrider,
+        "efficiency" => Enchantment::Efficiency,
+        "feather_falling" => Enchantment::FeatherFalling,
+        "fire_aspect" => Enchantment::FireAspect,
+        "fire_protection" => Enchantment::FireProtection,
+        "flame" => Enchantment::Flame,
+        "fortune" => Enchantment::Fortune,
+        "frost_walker" => Enchantment::FrostWalker,
+        "impaling" => Enchantment::Impaling,
+        "infinity" => Enchantment::Infinity,
+        "knockback" => Enchantment::Knockback,
+        "looting" => Enchantment::Looting,
+        "loyalty" => Enchantment::Loyalty,
+        "luck_of_the_sea" => Enchantment::LuckOfTheSea,
+        "lunge" => Enchantment::Lunge,
+        "lure" => Enchantment::Lure,
+        "mending" => Enchantment::Mending,
+        "multishot" => Enchantment::Multishot,
+        "piercing" => Enchantment::Piercing,
+        "power" => Enchantment::Power,
+        "projectile_protection" => Enchantment::ProjectileProtection,
+        "protection" => Enchantment::Protection,
+        "punch" => Enchantment::Punch,
+        "quick_charge" => Enchantment::QuickCharge,
+        "respiration" => Enchantment::Respiration,
+        "riptide" => Enchantment::Riptide,
+        "sharpness" => Enchantment::Sharpness,
+        "silk_touch" => Enchantment::SilkTouch,
+        "smite" => Enchantment::Smite,
+        "soul_speed" => Enchantment::SoulSpeed,
+        "sweeping_edge" => Enchantment::SweepingEdge,
+        "swift_sneak" => Enchantment::SwiftSneak,
+        "thorns" => Enchantment::Thorns,
+        "unbreaking" => Enchantment::Unbreaking,
+        "vanishing_curse" => Enchantment::VanishingCurse,
+        "wind_burst" => Enchantment::WindBurst,
+        _ => return None,
+    })
+}
+
+fn nbt_at(tree: &NbtTree, i: u32) -> Option<&NbtTag> {
+    tree.tags.get(i as usize)
+}
+
+fn compound_child<'a>(tree: &'a NbtTree, tag: &'a NbtTag, key: &str) -> Option<&'a NbtTag> {
+    let NbtTag::Compound(entries) = tag else {
+        return None;
+    };
+    let e = entries.iter().find(|e| e.key == key)?;
+    nbt_at(tree, e.value)
+}
+
+fn nbt_level(tag: &NbtTag) -> Option<u32> {
+    match tag {
+        NbtTag::Byte(v) => u32::try_from(*v).ok(),
+        NbtTag::Short(v) => u32::try_from(*v).ok(),
+        NbtTag::Int(v) => u32::try_from(*v).ok(),
+        NbtTag::Long(v) => u32::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+fn collect_enchant_map(tree: &NbtTree, entries: &[NbtEntry]) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for e in entries {
+        if e.key == "levels"
+            && let Some(NbtTag::Compound(inner)) = nbt_at(tree, e.value)
+        {
+            out.extend(collect_enchant_map(tree, inner));
+            continue;
+        }
+        if e.key == "show_in_tooltip" {
+            continue;
+        }
+        if let Some(tag) = nbt_at(tree, e.value)
+            && let Some(lvl) = nbt_level(tag)
+            && lvl > 0
+        {
+            out.push((fuel::normalize(&e.key), lvl));
+        }
+    }
+    out
+}
+
+fn collect_enchant_list(tree: &NbtTree, ids: &[u32]) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    for &idx in ids {
+        let Some(NbtTag::Compound(entries)) = nbt_at(tree, idx) else {
+            continue;
+        };
+        let mut id = None;
+        let mut lvl = None;
+        for e in entries {
+            let Some(tag) = nbt_at(tree, e.value) else {
+                continue;
+            };
+            match e.key.as_str() {
+                "id" => {
+                    if let NbtTag::StringTag(s) = tag {
+                        id = Some(fuel::normalize(s));
+                    }
+                }
+                "lvl" | "level" => lvl = nbt_level(tag),
+                _ => {}
+            }
+        }
+        if let (Some(id), Some(lvl)) = (id, lvl)
+            && lvl > 0
+        {
+            out.push((id, lvl));
+        }
+    }
+    out
+}
+
+fn enchants_from_nbt(tree: &NbtTree) -> Vec<(String, u32)> {
+    let Some(root) = nbt_at(tree, tree.root) else {
+        return Vec::new();
+    };
+    let Some(components) = compound_child(tree, root, "components") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["minecraft:enchantments", "minecraft:stored_enchantments"] {
+        match compound_child(tree, components, key) {
+            Some(NbtTag::Compound(entries)) => out.extend(collect_enchant_map(tree, entries)),
+            Some(NbtTag::ListTag(ids)) => out.extend(collect_enchant_list(tree, ids)),
+            _ => {}
+        }
+    }
+    out
 }
 
 pumpkin_plugin_api::register_plugin!(DynamicsPlugin);

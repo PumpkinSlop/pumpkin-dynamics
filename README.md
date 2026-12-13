@@ -18,6 +18,14 @@ Parity vs Thermal Expansion 1.20: see [docs/PARITY.md](docs/PARITY.md).
 | Numismatic Dynamo | Iron/copper nugget **32 000**, gold nugget **64 000**, netherite ingot **320 000** | Coin stand-ins. |
 | Lapidary Dynamo | Diamond **500 000**, emerald **125 000**, lapis/quartz/amethyst/prismarine crystals **40 000** | |
 | Gourmand Dynamo | Food (`nutrition × 1600`, cake **25 600**) | Stew / remainder foods rejected. |
+| Disenchantment Dynamo | Enchanted gear/books (Thermal min-cost formula × 8000); XP bottle **32 000** | Books via `to-nbt` stored_enchantments. |
+
+Sneak-right-click a dynamo with an augment to install (one of each type). Installed augments persist and drop on break.
+
+| Augment | Effect |
+|---|---|
+| Dynamo Output Augment | ×2 PF/t (push 320), −15% energy from fuel |
+| Dynamo Efficiency Augment | +10% energy from fuel |
 
 Energy buffers live in the `modkit-energy` library plugin (reached through `pumpkin_modkit::energy`
 over upstream IPC), so any plugin
@@ -35,6 +43,9 @@ block with an insertable buffer receives power (for example a Jack O'Storage Con
 | Numismatic Dynamo | same, centre `minecraft:gold_nugget` |
 | Lapidary Dynamo | same, centre `minecraft:amethyst_shard` |
 | Gourmand Dynamo | same, centre `minecraft:bread` |
+| Disenchantment Dynamo | same, centre `minecraft:experience_bottle` |
+| Dynamo Output Augment | ` C ` / `RSR` / ` C ` (coil, redstone block, servo) |
+| Dynamo Efficiency Augment | ` C ` / `GSG` / ` C ` (coil, gold ingot, servo) |
 
 ## Notes
 

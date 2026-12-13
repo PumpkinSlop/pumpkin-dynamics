@@ -22,16 +22,19 @@ pub enum Kind {
     Lapidary,
     /// Food (Thermal gourmand).
     Gourmand,
+    /// Enchanted gear / books / XP bottles (Thermal disenchantment).
+    Disenchantment,
 }
 
 impl Kind {
     /// Dynamos registered **after** Stirling and the two crafting parts. Append-only.
-    pub const EXTRA: [Kind; 5] = [
+    pub const EXTRA: [Kind; 6] = [
         Kind::Magmatic,
         Kind::Compression,
         Kind::Numismatic,
         Kind::Lapidary,
         Kind::Gourmand,
+        Kind::Disenchantment,
     ];
 
     /// Block / item registry key.
@@ -44,6 +47,7 @@ impl Kind {
             Kind::Numismatic => crate::content::NUMISMATIC,
             Kind::Lapidary => crate::content::LAPIDARY,
             Kind::Gourmand => crate::content::GOURMAND,
+            Kind::Disenchantment => crate::content::DISENCHANTMENT,
         }
     }
 
@@ -57,6 +61,7 @@ impl Kind {
             Kind::Numismatic => "Numismatic Dynamo",
             Kind::Lapidary => "Lapidary Dynamo",
             Kind::Gourmand => "Gourmand Dynamo",
+            Kind::Disenchantment => "Disenchantment Dynamo",
         }
     }
 
@@ -70,6 +75,7 @@ impl Kind {
             Kind::Numismatic => "Gold nugget 64,000 PF; iron/copper nugget 32,000",
             Kind::Lapidary => "Diamond 500,000 PF; emerald 125,000; quartz 40,000",
             Kind::Gourmand => "Better food gives more; cake 25,600 PF",
+            Kind::Disenchantment => "Enchanted gear/books; XP bottle 32,000 PF",
         }
     }
 
@@ -83,6 +89,7 @@ impl Kind {
             Kind::Numismatic => "Out of fuel: add metal nuggets",
             Kind::Lapidary => "Out of fuel: add gems",
             Kind::Gourmand => "Out of fuel: add food",
+            Kind::Disenchantment => "Out of fuel: add enchanted items or XP bottles",
         }
     }
 
@@ -96,6 +103,7 @@ impl Kind {
             Kind::Numismatic => "minecraft:gold_nugget",
             Kind::Lapidary => "minecraft:amethyst_shard",
             Kind::Gourmand => "minecraft:bread",
+            Kind::Disenchantment => "minecraft:experience_bottle",
         }
     }
 
@@ -114,6 +122,8 @@ impl Kind {
             Some(Kind::Lapidary)
         } else if key == crate::content::GOURMAND {
             Some(Kind::Gourmand)
+        } else if key == crate::content::DISENCHANTMENT {
+            Some(Kind::Disenchantment)
         } else {
             None
         }
@@ -130,6 +140,18 @@ impl Kind {
             Kind::Numismatic => numismatic(id),
             Kind::Lapidary => lapidary(id),
             Kind::Gourmand => gourmand(id),
+            Kind::Disenchantment => {
+                crate::disenchant::fuel_value(&crate::fuel::FuelStack::plain(item, 1))
+            }
+        }
+    }
+
+    /// PF of a full fuel stack (Disenchantment uses enchantments; others ignore them).
+    #[must_use]
+    pub fn fuel_value_of(self, stack: &crate::fuel::FuelStack) -> Option<i64> {
+        match self {
+            Kind::Disenchantment => crate::disenchant::fuel_value(stack),
+            other => other.fuel_value(&stack.item),
         }
     }
 
@@ -301,6 +323,25 @@ mod tests {
         assert_eq!(Kind::Gourmand.fuel_value("rotten_flesh"), None);
         assert_eq!(Kind::Gourmand.fuel_value("chicken"), None);
         assert_eq!(Kind::Gourmand.fuel_value("honey_bottle"), None);
+    }
+
+    #[test]
+    fn disenchantment_xp_bottle_and_not_plain_gear() {
+        assert_eq!(
+            Kind::Disenchantment.fuel_value("experience_bottle"),
+            Some(32_000)
+        );
+        assert_eq!(Kind::Disenchantment.fuel_value("diamond_sword"), None);
+        let sword = crate::fuel::FuelStack {
+            item: "minecraft:diamond_sword".into(),
+            count: 1,
+            enchants: vec![("minecraft:sharpness".into(), 5)],
+        };
+        assert_eq!(Kind::Disenchantment.fuel_value_of(&sword), Some(46 * 8_000));
+        assert_eq!(
+            Kind::from_key(crate::content::DISENCHANTMENT),
+            Some(Kind::Disenchantment)
+        );
     }
 
     #[test]

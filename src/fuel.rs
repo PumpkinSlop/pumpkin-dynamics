@@ -111,7 +111,13 @@ pub fn items_accepted(pending: i64, value: i64, count: i64) -> i64 {
 /// One tick of generation: energy to produce from `pending` fuel with `room` left in the buffer.
 #[must_use]
 pub fn generate(pending: i64, room: i64) -> i64 {
-    GEN_PER_TICK.min(pending).min(room).max(0)
+    generate_at(pending, room, GEN_PER_TICK)
+}
+
+/// [`generate`] at a caller-supplied PF/t (output augment).
+#[must_use]
+pub fn generate_at(pending: i64, room: i64, rate: i64) -> i64 {
+    rate.min(pending).min(room).max(0)
 }
 
 /// Item key with the `minecraft:` namespace the host's item constructor expects.
@@ -142,8 +148,42 @@ pub fn stack_limit(item: &str) -> u8 {
     }
 }
 
-/// The fuel slot: item key (with namespace) and count.
-pub type FuelSlot = Option<(String, u8)>;
+/// One fuel stack in the dynamo slot (enchants for the Disenchantment Dynamo).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FuelStack {
+    /// Item key with namespace.
+    pub item: String,
+    /// Count in the slot.
+    pub count: u8,
+    /// Enchantments `(id, level)` (empty for every dynamo except Disenchantment).
+    pub enchants: Vec<(String, u32)>,
+}
+
+impl FuelStack {
+    /// Item and count, no enchantments.
+    #[must_use]
+    pub fn plain(item: &str, count: u8) -> Self {
+        Self {
+            item: normalize(item),
+            count,
+            enchants: Vec::new(),
+        }
+    }
+}
+
+/// Most items the fuel slot holds of `stack`. Enchanted gear and books are 1
+/// (vanilla enchanted-book max stack).
+#[must_use]
+pub fn slot_stack_limit(stack: &FuelStack) -> u8 {
+    if stack.enchants.is_empty() {
+        stack_limit(&stack.item)
+    } else {
+        1
+    }
+}
+
+/// The fuel slot.
+pub type FuelSlot = Option<FuelStack>;
 
 /// Puts up to `count` of `item` into `slot`; returns how many went in (0 for non-fuel or a
 /// different item already in the slot).
@@ -162,16 +202,24 @@ pub fn slot_insert_if(
     if !is_fuel(&item) || count == 0 {
         return 0;
     }
-    let limit = stack_limit(&item);
+    slot_insert_stack(slot, FuelStack::plain(&item, count))
+}
+
+/// Puts `stack` into `slot` when the item (and enchants) match.
+pub fn slot_insert_stack(slot: &mut FuelSlot, stack: FuelStack) -> u8 {
+    if stack.count == 0 {
+        return 0;
+    }
+    let limit = slot_stack_limit(&stack);
     match slot {
         None => {
-            let n = count.min(limit);
-            *slot = Some((item, n));
+            let n = stack.count.min(limit);
+            *slot = Some(FuelStack { count: n, ..stack });
             n
         }
-        Some((key, have)) if *key == item => {
-            let n = count.min(limit.saturating_sub(*have));
-            *have += n;
+        Some(have) if have.item == stack.item && have.enchants == stack.enchants => {
+            let n = stack.count.min(limit.saturating_sub(have.count));
+            have.count += n;
             n
         }
         Some(_) => 0,
@@ -180,18 +228,29 @@ pub fn slot_insert_if(
 
 /// Removes up to `amount` items from the slot and returns them.
 pub fn slot_take(slot: &mut FuelSlot, amount: u8) -> FuelSlot {
-    let (key, have) = slot.take()?;
-    let n = amount.min(have);
-    if n < have {
-        *slot = Some((key.clone(), have - n));
+    let have = slot.take()?;
+    let n = amount.min(have.count);
+    if n < have.count {
+        *slot = Some(FuelStack {
+            count: have.count - n,
+            ..have.clone()
+        });
     }
-    (n > 0).then_some((key, n))
+    (n > 0).then_some(FuelStack { count: n, ..have })
 }
 
 /// Starts burning the next fuel item when nothing is burning and the buffer has room.
 /// Returns true when an item was consumed.
 pub fn refuel(pending: &mut i64, burn_total: &mut i64, slot: &mut FuelSlot, room: i64) -> bool {
-    refuel_full(pending, burn_total, slot, room, fuel_value, |_| None).consumed
+    refuel_full(
+        pending,
+        burn_total,
+        slot,
+        room,
+        |s| fuel_value(&s.item),
+        |_| None,
+    )
+    .consumed
 }
 
 /// Result of trying to start the next fuel item.
@@ -209,22 +268,22 @@ pub fn refuel_full(
     burn_total: &mut i64,
     slot: &mut FuelSlot,
     room: i64,
-    value_of: impl Fn(&str) -> Option<i64>,
-    leftover_of: impl Fn(&str) -> Option<String>,
+    value_of: impl Fn(&FuelStack) -> Option<i64>,
+    leftover_of: impl Fn(&FuelStack) -> Option<String>,
 ) -> Refuel {
     if *pending > 0 || room <= 0 {
         return Refuel::default();
     }
-    let Some((key, count)) = slot.as_ref() else {
+    let Some(have) = slot.as_ref() else {
         return Refuel::default();
     };
-    let Some(value) = value_of(key) else {
+    let Some(value) = value_of(have) else {
         return Refuel::default();
     };
-    let leftover = leftover_of(key);
-    let left = count - 1;
+    let leftover = leftover_of(have);
+    let left = have.count - 1;
     if left == 0 {
-        *slot = leftover.map(|item| (item, 1));
+        *slot = leftover.map(|item| FuelStack::plain(&item, 1));
         *pending = value;
         *burn_total = value;
         return Refuel {
@@ -232,8 +291,8 @@ pub fn refuel_full(
             drop: None,
         };
     }
-    if let Some((_, c)) = slot.as_mut() {
-        *c = left;
+    if let Some(c) = slot.as_mut() {
+        c.count = left;
     }
     *pending = value;
     *burn_total = value;
@@ -290,6 +349,21 @@ pub struct Saved {
     pub burn_total: i64,
     /// Fuel slot contents.
     pub fuel: FuelSlot,
+    /// Output augment installed.
+    pub output: bool,
+    /// Efficiency augment installed.
+    pub efficiency: bool,
+}
+
+/// Fuel/augments to drop on break: restored RAM wins (newer than last save);
+/// unrestored RAM is an empty stub, so disk NBT wins.
+#[must_use]
+pub fn break_drop(ram: Option<Saved>, ram_restored: bool, disk: Option<Saved>) -> Option<Saved> {
+    if ram_restored {
+        ram.or(disk)
+    } else {
+        disk.or(ram)
+    }
 }
 
 /// Saved dynamo data as JSON text.
@@ -299,11 +373,46 @@ pub fn save_json(s: &Saved) -> String {
         "{{\"pending\":{},\"stored\":{},\"burn_total\":{}",
         s.pending, s.stored, s.burn_total
     );
-    if let Some((item, count)) = &s.fuel {
-        text.push_str(&format!(",\"fuel\":\"{item}\",\"fuel_count\":{count}"));
+    if let Some(fuel) = &s.fuel {
+        text.push_str(&format!(
+            ",\"fuel\":\"{}\",\"fuel_count\":{}",
+            fuel.item, fuel.count
+        ));
+        if !fuel.enchants.is_empty() {
+            let list: Vec<String> = fuel
+                .enchants
+                .iter()
+                .map(|(id, lvl)| format!("{id}:{lvl}"))
+                .collect();
+            text.push_str(&format!(",\"enchants\":\"{}\"", list.join(",")));
+        }
+    }
+    if s.output {
+        text.push_str(",\"output\":true");
+    }
+    if s.efficiency {
+        text.push_str(",\"efficiency\":true");
     }
     text.push('}');
     text
+}
+
+fn parse_enchants(text: &str) -> Vec<(String, u32)> {
+    let Some(at) = text.find("\"enchants\":\"") else {
+        return Vec::new();
+    };
+    let at = at + "\"enchants\":\"".len();
+    let Some(end) = text[at..].find('"') else {
+        return Vec::new();
+    };
+    text[at..at + end]
+        .split(',')
+        .filter_map(|pair| {
+            let (id, lvl) = pair.rsplit_once(':')?;
+            let lvl = lvl.parse().ok()?;
+            Some((normalize(id), lvl))
+        })
+        .collect()
 }
 
 /// Reads [`Saved`] from [`save_json`] text (older saves without the slot fields load too),
@@ -318,6 +427,7 @@ pub fn load_json(text: &str) -> Option<Saved> {
             .unwrap_or(rest.len());
         rest[..end].parse().ok()
     };
+    let flag = |name: &str| text.contains(&format!("\"{name}\":true"));
     let fuel = (|| {
         let at = text.find("\"fuel\":\"")? + "\"fuel\":\"".len();
         let end = text[at..].find('"')? + at;
@@ -326,7 +436,11 @@ pub fn load_json(text: &str) -> Option<Saved> {
         if item.ends_with(":air") || item == "air" {
             None
         } else {
-            Some((item, count))
+            Some(FuelStack {
+                item,
+                count,
+                enchants: parse_enchants(text),
+            })
         }
     })();
     Some(Saved {
@@ -334,6 +448,8 @@ pub fn load_json(text: &str) -> Option<Saved> {
         stored: field("stored")?.clamp(0, BUFFER),
         burn_total: field("burn_total").unwrap_or(0).clamp(0, MAX_FUEL),
         fuel,
+        output: flag("output"),
+        efficiency: flag("efficiency"),
     })
 }
 
@@ -345,7 +461,8 @@ mod tests {
             pending: 16_000,
             stored: 250,
             burn_total: 16_000,
-            fuel: Some(("minecraft:coal".into(), 12)),
+            fuel: Some(FuelStack::plain("minecraft:coal", 12)),
+            ..Saved::default()
         };
         assert_eq!(load_json(&save_json(&s)), Some(s));
         let wild = Saved {
@@ -393,17 +510,17 @@ mod tests {
         let mut slot = None;
         assert_eq!(slot_insert(&mut slot, "coal", 30), 30);
         assert_eq!(slot_insert(&mut slot, "minecraft:coal", 64), 34);
-        assert_eq!(slot, Some(("minecraft:coal".into(), 64)));
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:coal", 64)));
         assert_eq!(slot_insert(&mut slot, "charcoal", 1), 0, "different fuel");
         assert_eq!(slot_insert(&mut slot, "stone", 1), 0, "not a fuel");
         assert_eq!(
             slot_take(&mut slot, 32),
-            Some(("minecraft:coal".into(), 32))
+            Some(FuelStack::plain("minecraft:coal", 32))
         );
-        assert_eq!(slot, Some(("minecraft:coal".into(), 32)));
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:coal", 32)));
         assert_eq!(
             slot_take(&mut slot, 99),
-            Some(("minecraft:coal".into(), 32))
+            Some(FuelStack::plain("minecraft:coal", 32))
         );
         assert_eq!(slot, None);
         assert_eq!(slot_take(&mut slot, 1), None);
@@ -414,11 +531,11 @@ mod tests {
     #[test]
     fn refuel_starts_one_item_when_idle_with_room() {
         let (mut pending, mut total) = (0, 0);
-        let mut slot = Some(("minecraft:coal".to_owned(), 2));
+        let mut slot = Some(FuelStack::plain("minecraft:coal", 2));
         assert!(!refuel(&mut pending, &mut total, &mut slot, 0), "no room");
         assert!(refuel(&mut pending, &mut total, &mut slot, 100));
         assert_eq!((pending, total), (16_000, 16_000));
-        assert_eq!(slot, Some(("minecraft:coal".into(), 1)));
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:coal", 1)));
         assert!(
             !refuel(&mut pending, &mut total, &mut slot, 100),
             "still burning"
@@ -497,29 +614,33 @@ mod tests {
 
     #[test]
     fn leftover_container_fills_empty_slot_or_drops() {
-        let value = |i: &str| crate::kinds::Kind::Magmatic.fuel_value(i);
-        let left = |i: &str| crate::kinds::Kind::Magmatic.leftover(i).map(str::to_owned);
+        let value = |s: &FuelStack| crate::kinds::Kind::Magmatic.fuel_value(&s.item);
+        let left = |s: &FuelStack| {
+            crate::kinds::Kind::Magmatic
+                .leftover(&s.item)
+                .map(str::to_owned)
+        };
         let (mut pending, mut total) = (0, 0);
-        let mut slot = Some(("minecraft:lava_bucket".into(), 1));
+        let mut slot = Some(FuelStack::plain("minecraft:lava_bucket", 1));
         let r = refuel_full(&mut pending, &mut total, &mut slot, 100, value, left);
         assert!(r.consumed);
         assert_eq!(r.drop, None);
-        assert_eq!(slot, Some(("minecraft:bucket".into(), 1)));
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:bucket", 1)));
         assert_eq!(pending, 100_000);
         pending = 0;
         assert!(!refuel_full(&mut pending, &mut total, &mut slot, 100, value, left).consumed);
 
-        let value = |i: &str| crate::kinds::Kind::Compression.fuel_value(i);
-        let left = |i: &str| {
+        let value = |s: &FuelStack| crate::kinds::Kind::Compression.fuel_value(&s.item);
+        let left = |s: &FuelStack| {
             crate::kinds::Kind::Compression
-                .leftover(i)
+                .leftover(&s.item)
                 .map(str::to_owned)
         };
         pending = 0;
-        slot = Some(("minecraft:honey_bottle".into(), 2));
+        slot = Some(FuelStack::plain("minecraft:honey_bottle", 2));
         let r = refuel_full(&mut pending, &mut total, &mut slot, 100, value, left);
         assert_eq!(r.drop.as_deref(), Some("minecraft:glass_bottle"));
-        assert_eq!(slot, Some(("minecraft:honey_bottle".into(), 1)));
+        assert_eq!(slot, Some(FuelStack::plain("minecraft:honey_bottle", 1)));
     }
 
     #[test]
@@ -534,16 +655,81 @@ mod tests {
     #[test]
     fn load_json_keeps_non_stirling_items() {
         let s = Saved {
-            fuel: Some(("minecraft:lava_bucket".into(), 1)),
+            fuel: Some(FuelStack::plain("minecraft:lava_bucket", 1)),
             pending: 100_000,
             stored: 0,
             burn_total: 100_000,
+            ..Saved::default()
         };
         assert_eq!(load_json(&save_json(&s)), Some(s));
         let empty = Saved {
-            fuel: Some(("minecraft:bucket".into(), 1)),
+            fuel: Some(FuelStack::plain("minecraft:bucket", 1)),
             ..Saved::default()
         };
         assert_eq!(load_json(&save_json(&empty)), Some(empty));
+    }
+
+    #[test]
+    fn save_round_trips_enchants_and_augments() {
+        let s = Saved {
+            pending: 368_000,
+            stored: 10,
+            burn_total: 368_000,
+            fuel: Some(FuelStack {
+                item: "minecraft:diamond_sword".into(),
+                count: 1,
+                enchants: vec![("minecraft:sharpness".into(), 5)],
+            }),
+            output: true,
+            efficiency: true,
+        };
+        assert_eq!(load_json(&save_json(&s)), Some(s));
+        let old = load_json("{\"pending\":1,\"stored\":2,\"burn_total\":3}").unwrap();
+        assert!(!old.output && !old.efficiency && old.fuel.is_none());
+    }
+
+    #[test]
+    fn enchanted_books_and_gear_cap_at_one() {
+        let book = FuelStack {
+            item: "minecraft:enchanted_book".into(),
+            count: 3,
+            enchants: vec![("minecraft:unbreaking".into(), 3)],
+        };
+        assert_eq!(slot_stack_limit(&book), 1);
+        let mut slot = None;
+        assert_eq!(slot_insert_stack(&mut slot, book.clone()), 1);
+        assert_eq!(slot_insert_stack(&mut slot, book), 0);
+        assert_eq!(slot.as_ref().map(|s| s.count), Some(1));
+        let sword = FuelStack {
+            item: "minecraft:diamond_sword".into(),
+            count: 1,
+            enchants: vec![("minecraft:sharpness".into(), 1)],
+        };
+        let mut gear = None;
+        assert_eq!(slot_insert_stack(&mut gear, sword.clone()), 1);
+        assert_eq!(slot_insert_stack(&mut gear, sword), 0);
+    }
+
+    #[test]
+    fn break_drop_prefers_disk_until_ram_is_restored() {
+        let disk = Saved {
+            pending: 16_000,
+            fuel: Some(FuelStack::plain("minecraft:coal", 4)),
+            output: true,
+            ..Saved::default()
+        };
+        let empty = Saved::default();
+        assert_eq!(
+            break_drop(Some(empty.clone()), false, Some(disk.clone())),
+            Some(disk.clone()),
+            "unrestored RAM is a stub"
+        );
+        assert_eq!(
+            break_drop(Some(empty.clone()), true, Some(disk.clone())),
+            Some(empty),
+            "restored RAM is newer than disk"
+        );
+        assert_eq!(break_drop(None, false, Some(disk.clone())), Some(disk));
+        assert_eq!(break_drop(None, false, None), None);
     }
 }
