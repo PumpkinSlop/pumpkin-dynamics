@@ -65,7 +65,7 @@ struct State {
     pack_url: String,
 }
 
-thread_local! {
+pumpkin_modkit::global_state! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
