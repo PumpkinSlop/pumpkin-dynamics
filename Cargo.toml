@@ -1,6 +1,6 @@
 [package]
 name = "pumpkin-dynamics"
-description = "Pumpkin Dynamics: power generators for PumpkinSlop (Stirling Dynamo)"
+description = "Pumpkin Dynamics: Thermal-style dynamos for PumpkinSlop"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"

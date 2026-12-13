@@ -128,9 +128,14 @@ pub fn normalize(item: &str) -> String {
 #[must_use]
 pub fn stack_limit(item: &str) -> u8 {
     let id = item.strip_prefix("minecraft:").unwrap_or(item);
-    if id.ends_with("_boat") || id.ends_with("_raft") {
+    if id.ends_with("_boat")
+        || id.ends_with("_raft")
+        || id.ends_with("_bucket")
+        || id == "bucket"
+        || id == "cake"
+    {
         1
-    } else if id.ends_with("_sign") {
+    } else if id.ends_with("_sign") || id == "honey_bottle" {
         16
     } else {
         64
@@ -143,8 +148,18 @@ pub type FuelSlot = Option<(String, u8)>;
 /// Puts up to `count` of `item` into `slot`; returns how many went in (0 for non-fuel or a
 /// different item already in the slot).
 pub fn slot_insert(slot: &mut FuelSlot, item: &str, count: u8) -> u8 {
+    slot_insert_if(slot, item, count, |i| fuel_value(i).is_some())
+}
+
+/// [`slot_insert`] with a caller-supplied fuel predicate (other dynamo kinds).
+pub fn slot_insert_if(
+    slot: &mut FuelSlot,
+    item: &str,
+    count: u8,
+    is_fuel: impl Fn(&str) -> bool,
+) -> u8 {
     let item = normalize(item);
-    if fuel_value(&item).is_none() || count == 0 {
+    if !is_fuel(&item) || count == 0 {
         return 0;
     }
     let limit = stack_limit(&item);
@@ -176,24 +191,56 @@ pub fn slot_take(slot: &mut FuelSlot, amount: u8) -> FuelSlot {
 /// Starts burning the next fuel item when nothing is burning and the buffer has room.
 /// Returns true when an item was consumed.
 pub fn refuel(pending: &mut i64, burn_total: &mut i64, slot: &mut FuelSlot, room: i64) -> bool {
+    refuel_full(pending, burn_total, slot, room, fuel_value, |_| None).consumed
+}
+
+/// Result of trying to start the next fuel item.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refuel {
+    /// True when one item was taken from the slot and `pending` was filled.
+    pub consumed: bool,
+    /// Leftover container that did not fit in the slot (more fuel still there).
+    pub drop: Option<String>,
+}
+
+/// [`refuel`] for other dynamo kinds. `drop` is a leftover container to spawn in the world.
+pub fn refuel_full(
+    pending: &mut i64,
+    burn_total: &mut i64,
+    slot: &mut FuelSlot,
+    room: i64,
+    value_of: impl Fn(&str) -> Option<i64>,
+    leftover_of: impl Fn(&str) -> Option<String>,
+) -> Refuel {
     if *pending > 0 || room <= 0 {
-        return false;
+        return Refuel::default();
     }
     let Some((key, count)) = slot.as_ref() else {
-        return false;
+        return Refuel::default();
     };
-    let Some(value) = fuel_value(key) else {
-        return false;
+    let Some(value) = value_of(key) else {
+        return Refuel::default();
     };
+    let leftover = leftover_of(key);
     let left = count - 1;
     if left == 0 {
-        *slot = None;
-    } else if let Some((_, c)) = slot.as_mut() {
+        *slot = leftover.map(|item| (item, 1));
+        *pending = value;
+        *burn_total = value;
+        return Refuel {
+            consumed: true,
+            drop: None,
+        };
+    }
+    if let Some((_, c)) = slot.as_mut() {
         *c = left;
     }
     *pending = value;
     *burn_total = value;
-    true
+    Refuel {
+        consumed: true,
+        drop: leftover,
+    }
 }
 
 /// Percent (0-100) of the current fuel item still to burn.
@@ -276,7 +323,11 @@ pub fn load_json(text: &str) -> Option<Saved> {
         let end = text[at..].find('"')? + at;
         let item = normalize(&text[at..end]);
         let count = u8::try_from(field("fuel_count")?.clamp(1, 64)).ok()?;
-        fuel_value(&item).map(|_| (item, count))
+        if item.ends_with(":air") || item == "air" {
+            None
+        } else {
+            Some((item, count))
+        }
     })();
     Some(Saved {
         pending: field("pending")?.clamp(0, MAX_FUEL),
@@ -442,5 +493,57 @@ mod tests {
         assert_eq!(items_accepted(0, 16_000, 64), 64);
         assert_eq!(items_accepted(MAX_FUEL - 16_000, 16_000, 64), 1);
         assert_eq!(items_accepted(MAX_FUEL, 16_000, 64), 0);
+    }
+
+    #[test]
+    fn leftover_container_fills_empty_slot_or_drops() {
+        let value = |i: &str| crate::kinds::Kind::Magmatic.fuel_value(i);
+        let left = |i: &str| crate::kinds::Kind::Magmatic.leftover(i).map(str::to_owned);
+        let (mut pending, mut total) = (0, 0);
+        let mut slot = Some(("minecraft:lava_bucket".into(), 1));
+        let r = refuel_full(&mut pending, &mut total, &mut slot, 100, value, left);
+        assert!(r.consumed);
+        assert_eq!(r.drop, None);
+        assert_eq!(slot, Some(("minecraft:bucket".into(), 1)));
+        assert_eq!(pending, 100_000);
+        pending = 0;
+        assert!(!refuel_full(&mut pending, &mut total, &mut slot, 100, value, left).consumed);
+
+        let value = |i: &str| crate::kinds::Kind::Compression.fuel_value(i);
+        let left = |i: &str| {
+            crate::kinds::Kind::Compression
+                .leftover(i)
+                .map(str::to_owned)
+        };
+        pending = 0;
+        slot = Some(("minecraft:honey_bottle".into(), 2));
+        let r = refuel_full(&mut pending, &mut total, &mut slot, 100, value, left);
+        assert_eq!(r.drop.as_deref(), Some("minecraft:glass_bottle"));
+        assert_eq!(slot, Some(("minecraft:honey_bottle".into(), 1)));
+    }
+
+    #[test]
+    fn stack_limits_match_vanilla_containers() {
+        assert_eq!(stack_limit("minecraft:lava_bucket"), 1);
+        assert_eq!(stack_limit("minecraft:bucket"), 1);
+        assert_eq!(stack_limit("minecraft:honey_bottle"), 16);
+        assert_eq!(stack_limit("minecraft:cake"), 1);
+        assert_eq!(stack_limit("minecraft:coal"), 64);
+    }
+
+    #[test]
+    fn load_json_keeps_non_stirling_items() {
+        let s = Saved {
+            fuel: Some(("minecraft:lava_bucket".into(), 1)),
+            pending: 100_000,
+            stored: 0,
+            burn_total: 100_000,
+        };
+        assert_eq!(load_json(&save_json(&s)), Some(s));
+        let empty = Saved {
+            fuel: Some(("minecraft:bucket".into(), 1)),
+            ..Saved::default()
+        };
+        assert_eq!(load_json(&save_json(&empty)), Some(empty));
     }
 }

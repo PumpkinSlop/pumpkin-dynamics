@@ -2,15 +2,22 @@
 
 Power generators for PumpkinSlop servers (PumpkinMC fork, plugin API v0.2).
 
-## Stirling Dynamo (`pumpkin_dynamics:stirling_dynamo`)
+Energy unit is **PF** (Pumpkin Flux). Dynamos share one shell: **40 PF/t**, buffer **20 000 PF**,
+push **160 PF/t** (back first, then any other neighbour). Right-click opens a hopper screen
+(generation, burn, fuel slot, stored energy, info). Fuel and burn state persist with the block.
 
-- Right-click it with a vanilla furnace fuel (coal, charcoal, coal block, blaze rod, logs, planks,
-  sticks, ...) to load the whole held stack (up to ~1.1M PF of fuel). Right-click with anything
-  else (or an empty hand) to see its status on the action bar.
-- Burns at **40 PF/t**; 1 burn tick of fuel = 10 PF (coal = 16 000 PF = 20 s).
-- Internal buffer **20 000 PF**; pushes up to **160 PF/t**, first into the block behind it (the block
-  you placed it against), then into any other neighbouring energy receiver.
-- Shows `active=true` (animated firebox) while burning.
+Parity vs Thermal Expansion 1.20: see [docs/PARITY.md](docs/PARITY.md).
+
+## Dynamos
+
+| Block | Fuel | Notes |
+|---|---|---|
+| Stirling Dynamo | Vanilla furnace fuel | Coal **16 000 PF**. Numbers frozen. |
+| Magmatic Dynamo | Lava bucket **100 000 PF** | Leftover empty bucket. No tanks. |
+| Compression Dynamo | Honey bottle **20 000 PF** | Creosote-scale stand-in. Leftover glass bottle. |
+| Numismatic Dynamo | Iron/copper nugget **32 000**, gold nugget **64 000**, netherite ingot **320 000** | Coin stand-ins. |
+| Lapidary Dynamo | Diamond **500 000**, emerald **125 000**, lapis/quartz/amethyst/prismarine crystals **40 000** | |
+| Gourmand Dynamo | Food (`nutrition × 1600`, cake **25 600**) | Stew / remainder foods rejected. |
 
 Energy buffers live in the `modkit-energy` library plugin (reached through `pumpkin_modkit::energy`
 over upstream IPC), so any plugin
@@ -23,11 +30,17 @@ block with an insertable buffer receives power (for example a Jack O'Storage Con
 | Copper Coil | ` C ` / `CRC` / ` C ` (copper ingot, redstone) |
 | Redstone Servo | `R` / `I` / `R` (redstone, iron ingot) |
 | Stirling Dynamo | ` C ` / `IFI` / `ISI` (coil, iron ingot, furnace, servo) |
+| Magmatic Dynamo | same, centre `minecraft:magma_block` |
+| Compression Dynamo | same, centre `minecraft:piston` |
+| Numismatic Dynamo | same, centre `minecraft:gold_nugget` |
+| Lapidary Dynamo | same, centre `minecraft:amethyst_shard` |
+| Gourmand Dynamo | same, centre `minecraft:bread` |
 
 ## Notes
 
 - Mechanics written from scratch; art is original (drawn by script, no third-party assets).
-- Fuel loaded into a dynamo is not saved across server restarts yet (the energy buffer is host-side).
+- Do not insert blocks/items in the middle of the registration list. Worlds store raw numeric
+  state ids. New content **appends**.
 
 ## Dependencies
 

@@ -4,11 +4,21 @@
 pub const NAMESPACE: &str = "pumpkin_dynamics";
 /// The Stirling Dynamo block (and its block item).
 pub const DYNAMO: &str = "pumpkin_dynamics:stirling_dynamo";
+/// Magmatic Dynamo: lava buckets.
+pub const MAGMATIC: &str = "pumpkin_dynamics:magmatic_dynamo";
+/// Compression Dynamo: honey bottles (liquid stand-in).
+pub const COMPRESSION: &str = "pumpkin_dynamics:compression_dynamo";
+/// Numismatic Dynamo: nuggets as coins.
+pub const NUMISMATIC: &str = "pumpkin_dynamics:numismatic_dynamo";
+/// Lapidary Dynamo: gems.
+pub const LAPIDARY: &str = "pumpkin_dynamics:lapidary_dynamo";
+/// Gourmand Dynamo: food.
+pub const GOURMAND: &str = "pumpkin_dynamics:gourmand_dynamo";
 /// Crafting part: copper coil.
 pub const COPPER_COIL: &str = "pumpkin_dynamics:copper_coil";
 /// Crafting part: redstone servo.
 pub const REDSTONE_SERVO: &str = "pumpkin_dynamics:redstone_servo";
-/// Plain items, in registration order (after the dynamo's block item).
+/// Plain items, in registration order (after the Stirling block item). Never insert here.
 pub const ITEMS: &[&str] = &[COPPER_COIL, REDSTONE_SERVO];
 
 /// `facing` values in declaration order (the state index uses this order).
@@ -82,6 +92,66 @@ pub const RECIPES: &[Shaped] = &[
             ('S', REDSTONE_SERVO),
         ],
     ),
+    (
+        MAGMATIC,
+        MAGMATIC,
+        1,
+        &[" C ", "IFI", "ISI"],
+        &[
+            ('C', COPPER_COIL),
+            ('I', "minecraft:iron_ingot"),
+            ('F', "minecraft:magma_block"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
+    (
+        COMPRESSION,
+        COMPRESSION,
+        1,
+        &[" C ", "IFI", "ISI"],
+        &[
+            ('C', COPPER_COIL),
+            ('I', "minecraft:iron_ingot"),
+            ('F', "minecraft:piston"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
+    (
+        NUMISMATIC,
+        NUMISMATIC,
+        1,
+        &[" C ", "IFI", "ISI"],
+        &[
+            ('C', COPPER_COIL),
+            ('I', "minecraft:iron_ingot"),
+            ('F', "minecraft:gold_nugget"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
+    (
+        LAPIDARY,
+        LAPIDARY,
+        1,
+        &[" C ", "IFI", "ISI"],
+        &[
+            ('C', COPPER_COIL),
+            ('I', "minecraft:iron_ingot"),
+            ('F', "minecraft:amethyst_shard"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
+    (
+        GOURMAND,
+        GOURMAND,
+        1,
+        &[" C ", "IFI", "ISI"],
+        &[
+            ('C', COPPER_COIL),
+            ('I', "minecraft:iron_ingot"),
+            ('F', "minecraft:bread"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
 ];
 
 #[cfg(test)]
@@ -115,5 +185,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extra_dynamos_append_after_stirling_parts() {
+        assert_eq!(ITEMS, &[COPPER_COIL, REDSTONE_SERVO]);
+        let outs: Vec<_> = RECIPES.iter().map(|r| r.1).collect();
+        assert_eq!(
+            outs,
+            [
+                COPPER_COIL,
+                REDSTONE_SERVO,
+                DYNAMO,
+                MAGMATIC,
+                COMPRESSION,
+                NUMISMATIC,
+                LAPIDARY,
+                GOURMAND,
+            ]
+        );
     }
 }

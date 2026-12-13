@@ -27,8 +27,9 @@ use pumpkin_plugin_api::{
     ShapedRecipeBuilder, TextComponent, common::ClickType, events_wit::InteractAction, permissions,
 };
 
-use crate::content::{self, DYNAMO};
+use crate::content;
 use crate::fuel;
+use crate::kinds::Kind;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -51,6 +52,7 @@ impl Key {
 
 #[derive(Default)]
 struct Dynamo {
+    kind: Kind,
     /// Fuel energy waiting to burn (PF).
     pending: i64,
     /// Energy value of the item being burnt (PF), for the progress readout.
@@ -72,6 +74,7 @@ struct Dynamo {
 /// Everything the screen shows.
 #[derive(Clone, PartialEq, Eq)]
 struct View {
+    kind: Kind,
     pending: i64,
     burn_total: i64,
     stored: i64,
@@ -86,8 +89,8 @@ struct Session {
 
 #[derive(Default)]
 struct State {
-    base: u32,
-    count: u32,
+    /// `base_state_id` and `state_count` per dynamo registry key.
+    ranges: HashMap<String, (u32, u32)>,
     dynamos: HashMap<Key, Dynamo>,
     /// Open screens by (player uuid high, low, window id).
     sessions: HashMap<(u64, u64, u8), Session>,
@@ -113,7 +116,7 @@ impl Plugin for DynamicsPlugin {
             name: content::NAMESPACE.into(),
             version: crate::VERSION.into(),
             authors: vec!["PumpkinSlop".into()],
-            description: "Pumpkin Dynamics: Stirling Dynamo power generator.".into(),
+            description: "Pumpkin Dynamics: Thermal-style dynamos (Stirling plus Magmatic, Compression, Numismatic, Lapidary, Gourmand).".into(),
             dependencies: vec![pumpkin_modkit::energy::PLUGIN_ID.into()],
             permissions: vec![
                 permissions::FS_READ_DATA.into(),
@@ -162,8 +165,8 @@ impl Plugin for DynamicsPlugin {
             false,
         );
         context.register_event_handler::<PlayerJoinEvent, _>(OnJoin, EventPriority::Normal, false);
-        let (base, count) = STATE.with(|s| (s.borrow().base, s.borrow().count));
-        tracing::info!(base, count, recipes, "pumpkin_dynamics loaded");
+        let n = STATE.with(|s| s.borrow().ranges.len());
+        tracing::info!(dynamos = n, recipes, "pumpkin_dynamics loaded");
         Ok(())
     }
 
@@ -172,9 +175,9 @@ impl Plugin for DynamicsPlugin {
     }
 }
 
-fn definition() -> BlockDefinition {
+fn definition(key: &str) -> BlockDefinition {
     BlockDefinition {
-        key: DYNAMO.into(),
+        key: key.into(),
         // Sorted by name: `active`, then `facing` (see content::state_index).
         properties: vec![
             BlockProperty {
@@ -238,25 +241,41 @@ fn shape() -> BlockShape {
     ])
 }
 
-fn register_content() -> Result<()> {
-    block_content::register_block(&definition()).map_err(|e| format!("block: {e}"))?;
+fn register_dynamo(kind: Kind) -> Result<()> {
+    let key = kind.key();
+    block_content::register_block(&definition(key)).map_err(|e| format!("block {key}: {e}"))?;
     block_placement::set_block_placement_rules(
-        DYNAMO,
+        key,
         &[PlacementRule {
             property: "facing".into(),
             source: PlacementSource::HorizontalFacing,
             opposite: true,
         }],
     )
-    .map_err(|e| format!("placement: {e}"))?;
-    plugin_block_entity::register_type(DYNAMO, true).map_err(|e| format!("be: {e}"))?;
+    .map_err(|e| format!("placement {key}: {e}"))?;
+    plugin_block_entity::register_type(key, true).map_err(|e| format!("be {key}: {e}"))?;
     item_content::register_item(&ItemDefinition {
-        key: DYNAMO.into(),
+        key: key.into(),
         components: vec![],
         max_stack_size: None,
     })
-    .map_err(|e| format!("item: {e}"))?;
-    block_content::set_block_item(DYNAMO, DYNAMO).map_err(|e| format!("block item: {e}"))?;
+    .map_err(|e| format!("item {key}: {e}"))?;
+    block_content::set_block_item(key, key).map_err(|e| format!("block item {key}: {e}"))?;
+    let entry = block_content::get_registered_blocks()
+        .into_iter()
+        .find(|e| e.key == key)
+        .ok_or_else(|| format!("{key} missing after registration"))?;
+    STATE.with(|s| {
+        s.borrow_mut()
+            .ranges
+            .insert(key.into(), (entry.base_state_id, entry.state_count));
+    });
+    Ok(())
+}
+
+fn register_content() -> Result<()> {
+    // Stirling first, then the two crafting parts, then extra dynamos. Never insert.
+    register_dynamo(Kind::Stirling)?;
     for name in content::ITEMS {
         item_content::register_item(&ItemDefinition {
             key: (*name).into(),
@@ -265,15 +284,9 @@ fn register_content() -> Result<()> {
         })
         .map_err(|e| format!("item {name}: {e}"))?;
     }
-    let entry = block_content::get_registered_blocks()
-        .into_iter()
-        .find(|e| e.key == DYNAMO)
-        .ok_or("dynamo missing after registration")?;
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        st.base = entry.base_state_id;
-        st.count = entry.state_count;
-    });
+    for kind in Kind::EXTRA {
+        register_dynamo(kind)?;
+    }
     Ok(())
 }
 
@@ -299,11 +312,23 @@ async fn build_pack() -> Result<()> {
     Ok(())
 }
 
-/// `(active, facing)` at `pos`, if it is a dynamo.
-fn dynamo_state(world: &World, pos: BlockPos) -> Option<(bool, usize)> {
+/// `(kind, active, facing)` at `pos`, if it is a dynamo.
+fn dynamo_at(world: &World, pos: BlockPos) -> Option<(Kind, bool, usize)> {
     let id = world.get_block_state_id(pos) as u32;
-    let (base, count) = STATE.with(|s| (s.borrow().base, s.borrow().count));
-    (count > 0 && id >= base && id < base + count).then(|| content::decode_index(id - base))
+    STATE.with(|s| {
+        for (key, (base, count)) in &s.borrow().ranges {
+            if *count > 0 && id >= *base && id < *base + *count {
+                let kind = Kind::from_key(key)?;
+                let (active, facing) = content::decode_index(id - *base);
+                return Some((kind, active, facing));
+            }
+        }
+        None
+    })
+}
+
+fn range_base(kind: Kind) -> Option<u32> {
+    STATE.with(|s| s.borrow().ranges.get(kind.key()).map(|r| r.0))
 }
 
 /// modkit's own `BlockPos` (used by the `modkit-energy` client) from the host position.
@@ -319,10 +344,13 @@ fn ensure_buffer(world: World, pos: BlockPos) {
     );
 }
 
-fn track(world: &World, pos: BlockPos) {
+fn track(world: &World, pos: BlockPos, kind: Kind) {
     let key = Key::new(world, pos);
     STATE.with(|s| {
-        s.borrow_mut().dynamos.entry(key).or_default();
+        s.borrow_mut().dynamos.entry(key).or_insert_with(|| Dynamo {
+            kind,
+            ..Dynamo::default()
+        });
     });
 }
 
@@ -330,13 +358,16 @@ struct OnPlace;
 impl EventHandler<BlockPlaceEvent> for OnPlace {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockPlaceEvent>) {
         let Ok(ev) = event.get() else { return };
-        if ev.block_placed != DYNAMO || ev.cancelled {
+        let Some(kind) = Kind::from_key(&ev.block_placed) else {
+            return;
+        };
+        if ev.cancelled {
             return;
         }
         let _ = ev
             .target_world
-            .set_plugin_block_entity(ev.block_pos, DYNAMO);
-        track(&ev.target_world, ev.block_pos);
+            .set_plugin_block_entity(ev.block_pos, kind.key());
+        track(&ev.target_world, ev.block_pos, kind);
         STATE.with(|s| {
             if let Some(d) = s
                 .borrow_mut()
@@ -358,7 +389,7 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
         let Ok(ev) = event.get() else { return };
         let key = Key::new(&ev.target_world, ev.block_pos);
         let removed = STATE.with(|s| s.borrow_mut().dynamos.remove(&key));
-        if removed.is_some() || dynamo_state(&ev.target_world, ev.block_pos).is_some() {
+        if removed.is_some() || dynamo_at(&ev.target_world, ev.block_pos).is_some() {
             energy::remove(ev.target_world, epos(ev.block_pos));
         }
         // The fuel in the slot drops with the block.
@@ -396,16 +427,16 @@ impl EventHandler<PlayerInteractEvent> for OnInteract {
             return;
         }
         let Some(pos) = ev.clicked_pos else { return };
-        if dynamo_state(&ev.target_world, pos).is_none() {
+        let Some((kind, _, _)) = dynamo_at(&ev.target_world, pos) else {
             return;
-        }
+        };
         let _ = event.update(|e| e.cancelled = true);
-        let _ = ev.target_world.set_plugin_block_entity(pos, DYNAMO);
-        track(&ev.target_world, pos);
+        let _ = ev.target_world.set_plugin_block_entity(pos, kind.key());
+        track(&ev.target_world, pos, kind);
         let key = Key::new(&ev.target_world, pos);
         if should_open(&ev.player, &key) {
             restore_saved(&ev.target_world, pos, &key);
-            open_screen(&ev.player, key, pos).await;
+            open_screen(&ev.player, key, pos, kind).await;
         }
     }
 }
@@ -432,13 +463,13 @@ fn should_open(player: &Player, key: &Key) -> bool {
 
 const OPEN_DEDUPE: std::time::Duration = std::time::Duration::from_millis(400);
 
-async fn open_screen(player: &Player, key: Key, pos: BlockPos) {
-    let gui = Gui::new(Screen::Hopper, TextComponent::text("Stirling Dynamo"));
+async fn open_screen(player: &Player, key: Key, pos: BlockPos, kind: Kind) {
+    let gui = Gui::new(Screen::Hopper, TextComponent::text(kind.title()));
     // Every click is handled in OnClick (cancelled and applied by hand).
     gui.set_allow_grab_items(true).await;
     gui.set_allow_put_items(true).await;
     let inv = gui.get_inventory().await;
-    let view = view_of(player.get_world(), pos, &key);
+    let view = view_of(player.get_world(), pos, &key, kind);
     render(&inv, &view).await;
     let screen_id = player.open_gui(gui).await;
     let id = player.get_id();
@@ -454,17 +485,19 @@ async fn open_screen(player: &Player, key: Key, pos: BlockPos) {
 }
 
 /// Current numbers of the dynamo at `pos`.
-fn view_of(world: World, pos: BlockPos, key: &Key) -> View {
+fn view_of(world: World, pos: BlockPos, key: &Key, kind: Kind) -> View {
     let stored = energy::get(world, epos(pos)).map_or(0, |b| b.stored);
     STATE.with(|s| {
         s.borrow().dynamos.get(key).map_or(
             View {
+                kind,
                 pending: 0,
                 burn_total: 0,
                 stored,
                 slot: None,
             },
             |d| View {
+                kind: d.kind,
                 pending: d.pending,
                 burn_total: d.burn_total,
                 stored,
@@ -493,10 +526,7 @@ async fn render(inv: &Inventory, v: &View) {
     } else if v.slot.is_some() {
         ("Generating 0 PF/t".to_owned(), "Starting up")
     } else {
-        (
-            "Generating 0 PF/t".to_owned(),
-            "Out of fuel: add coal to the slot",
-        )
+        ("Generating 0 PF/t".to_owned(), v.kind.empty_prompt())
     };
     let gen_icon = Icon::new("minecraft:redstone")
         .name(gen_name)
@@ -530,7 +560,7 @@ async fn render(inv: &Inventory, v: &View) {
     let out_icon = Icon::new("minecraft:hopper")
         .name(format!("Pushes up to {} PF/t", fuel::MAX_PUSH))
         .lore("Out of the back, then to any other neighbour")
-        .lore("Coal gives 16,000 PF (400 ticks of burning)");
+        .lore(v.kind.fuel_hint());
 
     inv.set_item(0, Some(gen_icon.to_stack().await)).await;
     inv.set_item(1, Some(burn_icon.to_stack().await)).await;
@@ -581,6 +611,15 @@ async fn non_empty(item: Option<ItemStack>) -> Option<ItemStack> {
     }
 }
 
+fn kind_of(key: &Key) -> Kind {
+    STATE.with(|s| {
+        s.borrow()
+            .dynamos
+            .get(key)
+            .map_or(Kind::Stirling, |d| d.kind)
+    })
+}
+
 struct OnClick;
 impl EventHandler<InventoryClickEvent> for OnClick {
     async fn handle(&self, _server: Server, event: EventRef<'_, InventoryClickEvent>) {
@@ -612,16 +651,16 @@ impl EventHandler<InventoryClickEvent> for OnClick {
         }
         let _ = event.update(|e| e.cancelled = true);
         let world = ev.player.get_world();
-        if dynamo_state(&world, pos).is_none() {
+        let Some((kind, _, _)) = dynamo_at(&world, pos) else {
             return;
-        }
+        };
         if in_top {
             if ev.slot == FUEL_SLOT {
                 let cursor = non_empty(ev.cursor).await;
-                click_fuel_slot(&ev.player, &key, ev.click_type, cursor).await;
+                click_fuel_slot(&ev.player, &key, kind, ev.click_type, cursor).await;
             }
         } else if let Some(item) = non_empty(ev.clicked_item).await {
-            shift_in(&ev.player, &key, ev.slot - TOP_SLOTS, item).await;
+            shift_in(&ev.player, &key, kind, ev.slot - TOP_SLOTS, item).await;
         }
         refresh_session(&ev.player, skey, &key, pos).await;
         ev.player.get_inventory().sync();
@@ -630,7 +669,8 @@ impl EventHandler<InventoryClickEvent> for OnClick {
 
 /// Repaints one open screen from the dynamo's current numbers.
 async fn refresh_session(player: &Player, skey: (u64, u64, u8), key: &Key, pos: BlockPos) {
-    let view = view_of(player.get_world(), pos, key);
+    let kind = kind_of(key);
+    let view = view_of(player.get_world(), pos, key, kind);
     let session = STATE.with(|s| s.borrow_mut().sessions.remove(&skey));
     if let Some(session) = session {
         render(&session.inv, &view).await;
@@ -645,7 +685,13 @@ async fn refresh_session(player: &Player, skey: (u64, u64, u8), key: &Key, pos: 
 }
 
 /// Click on the fuel slot: pick up, put down (all or one), swap, or shift out to the inventory.
-async fn click_fuel_slot(player: &Player, key: &Key, click: ClickType, cursor: Option<ItemStack>) {
+async fn click_fuel_slot(
+    player: &Player,
+    key: &Key,
+    kind: Kind,
+    click: ClickType,
+    cursor: Option<ItemStack>,
+) {
     let inv = player.get_inventory();
     let slot = STATE.with(|s| s.borrow().dynamos.get(key).and_then(|d| d.slot.clone()));
     let right = matches!(click, ClickType::Right);
@@ -675,16 +721,17 @@ async fn click_fuel_slot(player: &Player, key: &Key, click: ClickType, cursor: O
             }
             Some(held) => {
                 let name = fuel::normalize(&held.get_registry_key().await);
-                if fuel::fuel_value(&name).is_none() {
+                if kind.fuel_value(&name).is_none() {
                     return;
                 }
                 let have = held.get_count().await;
                 let amount = if right { 1 } else { have };
                 let put = STATE.with(|s| {
-                    s.borrow_mut()
-                        .dynamos
-                        .get_mut(key)
-                        .map_or(0, |d| fuel::slot_insert(&mut d.slot, &name, amount))
+                    s.borrow_mut().dynamos.get_mut(key).map_or(0, |d| {
+                        fuel::slot_insert_if(&mut d.slot, &name, amount, |i| {
+                            kind.fuel_value(i).is_some()
+                        })
+                    })
                 });
                 if put > 0 {
                     let rest = have - put;
@@ -720,16 +767,15 @@ fn set_slot(key: &Key, slot: fuel::FuelSlot) {
 
 /// Shift-click on an inventory stack: fuel goes into the fuel slot. `rel` is the index within
 /// the inventory part of the screen (0-26 main inventory, 27-35 hotbar).
-async fn shift_in(player: &Player, key: &Key, rel: i16, item: ItemStack) {
+async fn shift_in(player: &Player, key: &Key, kind: Kind, rel: i16, item: ItemStack) {
     let inv = player.get_inventory();
     let storage_index = if rel < 27 { rel + 9 } else { rel - 27 };
     let name = fuel::normalize(&item.get_registry_key().await);
     let have = item.get_count().await;
     let put = STATE.with(|s| {
-        s.borrow_mut()
-            .dynamos
-            .get_mut(key)
-            .map_or(0, |d| fuel::slot_insert(&mut d.slot, &name, have))
+        s.borrow_mut().dynamos.get_mut(key).map_or(0, |d| {
+            fuel::slot_insert_if(&mut d.slot, &name, have, |i| kind.fuel_value(i).is_some())
+        })
     });
     if put == 0 {
         return;
@@ -768,15 +814,15 @@ struct OnTick;
 impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
     async fn handle(&self, _server: Server, event: EventRef<'_, PluginBlockEntityTickEvent>) {
         let Ok(ev) = event.get() else { return };
-        if ev.type_name != DYNAMO {
+        let Some(kind) = Kind::from_key(&ev.type_name) else {
             return;
-        }
+        };
         let pos = ev.position;
-        let Some((active, facing)) = dynamo_state(&ev.target_world, pos) else {
+        let Some((_, active, facing)) = dynamo_at(&ev.target_world, pos) else {
             return;
         };
         let key = Key::new(&ev.target_world, pos);
-        track(&ev.target_world, pos);
+        track(&ev.target_world, pos, kind);
         let world = || event.get().ok().map(|e| e.target_world);
         let buffer = match world().and_then(|w| energy::get(w, epos(pos))) {
             Some(b) => b,
@@ -812,16 +858,30 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             .and_then(|w| energy::get(w, epos(pos)))
             .unwrap_or(buffer);
         // Start the next fuel item once the current one is spent and the buffer has room.
-        STATE.with(|s| {
-            if let Some(d) = s.borrow_mut().dynamos.get_mut(&key) {
-                fuel::refuel(
+        let leftover = STATE.with(|s| {
+            s.borrow_mut().dynamos.get_mut(&key).and_then(|d| {
+                fuel::refuel_full(
                     &mut d.pending,
                     &mut d.burn_total,
                     &mut d.slot,
                     buffer.room(),
-                );
-            }
+                    |item| kind.fuel_value(item),
+                    |item| kind.leftover(item).map(str::to_owned),
+                )
+                .drop
+            })
         });
+        if let Some(item) = leftover {
+            let at = (
+                f64::from(pos.x) + 0.5,
+                f64::from(pos.y) + 0.5,
+                f64::from(pos.z) + 0.5,
+            );
+            let _ = ev
+                .target_world
+                .drop_item_naturally(at, ItemStack::new(&item, 1))
+                .await;
+        }
         let pending = STATE.with(|s| s.borrow().dynamos.get(&key).map_or(0, |d| d.pending));
         let made = fuel::generate(pending, buffer.room());
         let made = if made > 0 {
@@ -863,6 +923,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             .map_or(0, |b| b.stored);
         let view = STATE.with(|s| {
             s.borrow().dynamos.get(&key).map(|d| View {
+                kind: d.kind,
                 pending: d.pending,
                 burn_total: d.burn_total,
                 stored: stored_now,
@@ -892,7 +953,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             false
         });
         if save {
-            let bytes = crate::nbt::write_be(DYNAMO, &fuel::save_json(&to_save));
+            let bytes = crate::nbt::write_be(kind.key(), &fuel::save_json(&to_save));
             let _ = ev.target_world.set_block_entity_nbt(pos, &bytes);
         }
         // Keep open screens live (a few times a second is plenty).
@@ -923,7 +984,9 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let pending = view.pending;
         let now_active = made > 0 || (pending > 0 && buffer.room() == 0);
         if now_active != active {
-            let base = STATE.with(|s| s.borrow().base);
+            let Some(base) = range_base(kind) else {
+                return;
+            };
             let id = base + content::state_index(now_active, facing);
             ev.target_world
                 .set_block_state(

@@ -1,16 +1,17 @@
 //! Pumpkin Dynamics: power generators for PumpkinSlop.
 //!
-//! One block for now, the **Stirling Dynamo**: it burns vanilla furnace fuel, turns it into
-//! energy (PF) and pushes that energy into the block behind it first, then into any other
-//! neighbouring energy receiver (for example a Jack O'Storage Controller). Energy buffers live
-//! in the host registry (see `pumpkin_modkit::energy`), so any plugin can receive.
+//! Dynamos burn a fuel list into energy (PF) and push that energy into the block behind
+//! them first, then into any other neighbouring energy receiver (for example a Jack
+//! O'Storage Controller). Energy buffers live in the host registry (see
+//! `pumpkin_modkit::energy`), so any plugin can receive.
 //!
-//! All mechanics are written from scratch; the art is original (see `pack/README.md`).
+//! All mechanics are written from scratch; the art is original (see `pack/`).
 
 #![deny(missing_docs)]
 
 pub mod content;
 pub mod fuel;
+pub mod kinds;
 pub mod nbt;
 
 #[cfg(target_family = "wasm")]
