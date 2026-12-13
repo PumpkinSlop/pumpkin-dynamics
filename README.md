@@ -50,7 +50,8 @@ RS Control: Ignore / High (run when powered) / Low (run when unpowered), default
 
 ## Notes
 
-- Mechanics written from scratch; art is original (drawn by script, no third-party assets).
+- Mechanics written from scratch; art is original (`scripts/gen_item_textures.py`, no third-party assets).
+- Creative tab: `pack/assets/pumpkin_dynamics/pumpkinslop/tab.json` (client reads it per namespace).
 - Do not insert blocks/items in the middle of the registration list. Worlds store raw numeric
   state ids. New content **appends**.
 
