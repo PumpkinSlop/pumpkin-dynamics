@@ -17,7 +17,7 @@ All seven Thermal dynamos share this shell. Stirling already implements a subset
 
 | Feature | Thermal 1.20 | PF / ours | Status | Why |
 |---|---|---|---|---|
-| Base generation | 40 RF/t (`baseProcessTick`) | 40 PF/t | **done** (Stirling only) | Matches Thermal default |
+| Base generation | 40 RF/t (`baseProcessTick`) | 40 PF/t | **done** (six dynamos) | Matches Thermal default |
 | Internal buffer | `EnergyStorageCoFH(BASE_ENERGY≈20,000)` | 20,000 PF | **done** | Same number |
 | Max extract / push | Thermal extract is ~buffer/50 (400 RF/t class) and **coil face only** | 160 PF/t, **back first, then any neighbour** | **partial** | Stirling chose 160 (4× gen). Extra neighbour push is intentional interoperability with Jack O’Storage; Thermal only emits through the coil |
 | Coil / output facing | 6-way `FACING_ALL`; coil **is** the output face | Horizontal 4-way `facing`; coil is always on top; energy leaves the **back** (placement opposite) | **partial** | Adding `up`/`down` to Stirling `facing` would shift inactive state indices and scramble worlds. New dynamos keep the Stirling 4-way layout so models/screens match |
@@ -27,7 +27,7 @@ All seven Thermal dynamos share this shell. Stirling already implements a subset
 | Waterlogged | `WATERLOGGED` + fluid state | Not waterlogged | **blocked-by-platform** | No plugin fluid-in-block / waterlogged placement API |
 | Item/fluid input sides | All sides except coil; coil input needs Transmission Coil Ducting | Player GUI slot only | **partial** | No item-pipe / fluid-duct APIs. Hoppers-into-plugin-BE not wired |
 | GUI | Machine GUI: fuel, energy, augment tab, redstone/config tabs | Hopper 5-slot: gen, burn, fuel, stored, info | **partial** | Reused on purpose. No augment tab (hopper has no extra slots). `open-gui` screen id is fork-only |
-| Persistence | Block entity NBT (fuel, energy, augments) | DynData JSON: pending, stored, burn_total, fuel stack | **done** for Stirling-style item fuel | Enchanted-item NBT for Disenchantment is a separate gap |
+| Persistence | Block entity NBT (fuel, energy, augments) | DynData JSON: pending, stored, burn_total, fuel stack | **done** for item fuel (incl. leftover buckets/bottles) | Enchanted-item NBT for Disenchantment is a separate gap |
 | Break drops | Block item + inventory | Block item (`SelfItem`) + fuel stack drop | **done** | |
 | Energy network | Forge energy caps | `modkit-energy` IPC | **done** | |
 
@@ -56,29 +56,29 @@ Recipe: original coil + iron + furnace + servo (not Thermal’s RF coil + iron g
 
 ### Compression Dynamo — liquid fuels (+ coolant in older docs)
 
-Thermal: `thermal:dynamo_compression`. Fuels per **1000 mB**:
+Thermal: `thermal:dynamo_compression`. Ours: `pumpkin_dynamics:compression_dynamo`. Fuels per **1000 mB**:
 
 | Fuel | Thermal RF | Ours | Status |
 |---|---|---|---|
-| Block | yes | not registered | **missing** |
+| Block | yes | registered, GUI, persist, drops | **partial** — bottle-in-slot, same 40/20k/160 shell as Stirling |
 | Creosote | 20,000 / bucket | no creosote fluid | **missing** |
 | Tree oil | 100,000 | no `thermal:tree_oil` | **missing** |
 | Refined biofuel | 1,000,000 | no `thermal:refined_biofuel` | **missing** |
 | Refined fuel | 1,500,000 | no `thermal:refined_fuel` | **missing** |
 | Coolant (1.12) | water / cryotheum | 1.20 manager is `SingleFluidFuelManager` (no coolant) | **missing** / not in 1.20 |
-| Fluid tanks / ducts | yes | none | **blocked-by-platform** — no fluid-container / tank WIT. Plan: bucket/bottle in the fuel slot, mark tanks **partial** |
-| Vanilla stand-in | n/a | none yet | **missing** — honey bottle is the planned creosote-scale stand-in (20,000 PF) |
+| Fluid tanks / ducts | yes | none | **blocked-by-platform** — no fluid-container / tank WIT |
+| Vanilla stand-in | n/a | **honey bottle 20,000 PF**, leftover glass bottle | **partial** — creosote-scale; extra bottles drop leftover glass into the world |
 
 ---
 
 ### Magmatic Dynamo — hot fluids
 
-Thermal: `thermal:dynamo_magmatic`.
+Thermal: `thermal:dynamo_magmatic`. Ours: `pumpkin_dynamics:magmatic_dynamo`.
 
 | Fuel | Thermal RF | Ours PF | Status |
 |---|---|---|---|
-| Block | yes | not registered | **missing** |
-| Lava | **100,000 / 1000 mB** | none yet | **missing** — plan: 100,000 PF per lava bucket, leftover empty bucket (tanks stay **partial**) |
+| Block | yes | registered, GUI, persist, drops | **partial** — bucket-in-slot, same shell as Stirling |
+| Lava | **100,000 / 1000 mB** | **100,000 PF / lava bucket**, leftover empty bucket | **partial** — Thermal fills a tank; we consume the bucket |
 | Blazing pyrotheum | 2,000,000 / bucket | no Thermal fluid | **missing** |
 | Fluid fill from world / ducts | yes | no | **blocked-by-platform** (no fluid API) |
 
@@ -86,15 +86,15 @@ Thermal: `thermal:dynamo_magmatic`.
 
 ### Numismatic Dynamo — coins
 
-Thermal: `thermal:dynamo_numismatic`. Coins are Thermal items (`forge:coins/*`).
+Thermal: `thermal:dynamo_numismatic`. Ours: `pumpkin_dynamics:numismatic_dynamo`. Coins are Thermal items (`forge:coins/*`); we use vanilla nuggets.
 
 | Fuel | Thermal RF | Ours PF | Status |
 |---|---|---|---|
-| Block | yes | not registered | **missing** |
-| Iron coin | 32,000 | none yet | **missing** — plan: iron nugget 32,000 PF |
-| Copper coin | 32,000 | none yet | **missing** — plan: copper nugget 32,000 PF |
-| Gold coin | 64,000 | none yet | **missing** — plan: gold nugget 64,000 PF |
-| Netherite coin | 320,000 | none yet | **missing** — plan: netherite ingot 320,000 PF (no nugget) |
+| Block | yes | registered, GUI, persist, drops | **partial** — nugget stand-ins, not Thermal coin items |
+| Iron coin | 32,000 | iron nugget **32,000** | **partial** |
+| Copper coin | 32,000 | copper nugget **32,000** | **partial** |
+| Gold coin | 64,000 | gold nugget **64,000** | **partial** |
+| Netherite coin | 320,000 | netherite ingot **320,000** (no nugget) | **partial** |
 | Signalum / lumium / enderium coins | 80k–160k class | n/a | **missing** — no Thermal metals |
 | Emerald (1.12 numismatic) | 200,000 (1.12) | lapidary in 1.20 | n/a |
 
@@ -102,14 +102,14 @@ Thermal: `thermal:dynamo_numismatic`. Coins are Thermal items (`forge:coins/*`).
 
 ### Lapidary Dynamo — gems
 
-Thermal: `thermal:dynamo_lapidary`.
+Thermal: `thermal:dynamo_lapidary`. Ours: `pumpkin_dynamics:lapidary_dynamo`.
 
 | Fuel | Thermal RF | Ours PF | Status |
 |---|---|---|---|
-| Block | yes | not registered | **missing** |
-| Diamond | 500,000 | none yet | **missing** — plan: 500,000 PF |
-| Emerald | 125,000 | none yet | **missing** — plan: 125,000 PF |
-| Lapis / quartz / amethyst / prismarine crystals | 40,000 | none yet | **missing** — plan: 40,000 PF each |
+| Block | yes | registered, GUI, persist, drops | **done** for vanilla gem list |
+| Diamond | 500,000 | **500,000** | **done** |
+| Emerald | 125,000 | **125,000** | **done** |
+| Lapis / quartz / amethyst / prismarine crystals | 40,000 | **40,000** each | **done** |
 | Ruby / sapphire | 125,000 | n/a | **missing** — no those gems |
 
 ---
@@ -139,14 +139,14 @@ Plus dedicated **experience bottle = 32,000 RF**.
 
 ### Gourmand Dynamo — food
 
-Thermal: `thermal:dynamo_gourmand`. Default 1600 RF × nutrition; ×2 beneficial effects; ×4 if saturation modifier > 1; ×2 fast food; **0** if harmful effect or crafting remainder.
+Thermal: `thermal:dynamo_gourmand`. Ours: `pumpkin_dynamics:gourmand_dynamo`. Default 1600 RF × nutrition; ×2 beneficial effects; ×4 if saturation modifier > 1; ×2 fast food; **0** if harmful effect or crafting remainder.
 
 | Fuel | Thermal RF | Ours PF | Status |
 |---|---|---|---|
-| Block | yes | not registered | **missing** |
-| Cake (dedicated) | 25,600 | none yet | **missing** — plan: 25,600 PF |
-| Nutrition foods | `nutrition * 1600` (+ mods) | none yet | **missing** — plan: hardcoded 1.21 foods (live `food` component is untyped bytes/NBT) |
-| Remainder foods (stew, honey, soup) | rejected | n/a | plan: reject, same as Thermal |
+| Block | yes | registered, GUI, persist, drops | **partial** — hardcoded 1.21 foods (live `food` component is untyped) |
+| Cake (dedicated) | 25,600 | **25,600** | **done** |
+| Nutrition foods | `nutrition * 1600` (+ mods) | same formula | **partial** — listed vanilla foods only |
+| Remainder foods (stew, honey, soup) | rejected | rejected | **done** |
 | Thermal crop blocks (apple block, …) | dedicated recipes | n/a | **missing** |
 
 ---
@@ -189,5 +189,7 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 
 - **Never insert** blocks or items in the middle of the registration list. Worlds store raw numeric state ids. New dynamos **append** after Stirling + copper coil + redstone servo.
 - Stirling behaviour and numbers stay frozen.
-- New dynamos must copy Stirling: 40 PF/t, 20,000 PF buffer, 160 PF/t push, hopper GUI, DynData persist, fuel drop on break, same 4-way facing.
-- Compression and Magmatic fluid handling, if added without a fluid API, is **bucket/bottle-in-slot** and stays **partial**.
+- New dynamos copy Stirling: 40 PF/t, 20,000 PF buffer, 160 PF/t push, hopper GUI, DynData persist, fuel drop on break, same 4-way facing.
+- Compression and Magmatic fluid handling is **bucket/bottle-in-slot** and stays **partial**.
+- Registration order: Stirling block+item, copper coil, redstone servo, then Magmatic → Compression → Numismatic → Lapidary → Gourmand.
+- Disenchantment not in this pass (`get-enchantments` exists; DynData is id+count).

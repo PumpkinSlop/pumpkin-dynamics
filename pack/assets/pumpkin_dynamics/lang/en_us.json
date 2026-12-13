@@ -2,5 +2,15 @@
  "block.pumpkin_dynamics.stirling_dynamo": "Stirling Dynamo",
  "item.pumpkin_dynamics.stirling_dynamo": "Stirling Dynamo",
  "item.pumpkin_dynamics.copper_coil": "Copper Coil",
- "item.pumpkin_dynamics.redstone_servo": "Redstone Servo"
+ "item.pumpkin_dynamics.redstone_servo": "Redstone Servo",
+ "block.pumpkin_dynamics.magmatic_dynamo": "Magmatic Dynamo",
+ "item.pumpkin_dynamics.magmatic_dynamo": "Magmatic Dynamo",
+ "block.pumpkin_dynamics.compression_dynamo": "Compression Dynamo",
+ "item.pumpkin_dynamics.compression_dynamo": "Compression Dynamo",
+ "block.pumpkin_dynamics.numismatic_dynamo": "Numismatic Dynamo",
+ "item.pumpkin_dynamics.numismatic_dynamo": "Numismatic Dynamo",
+ "block.pumpkin_dynamics.lapidary_dynamo": "Lapidary Dynamo",
+ "item.pumpkin_dynamics.lapidary_dynamo": "Lapidary Dynamo",
+ "block.pumpkin_dynamics.gourmand_dynamo": "Gourmand Dynamo",
+ "item.pumpkin_dynamics.gourmand_dynamo": "Gourmand Dynamo"
 }
