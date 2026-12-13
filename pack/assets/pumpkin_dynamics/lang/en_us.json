@@ -12,5 +12,9 @@
  "block.pumpkin_dynamics.lapidary_dynamo": "Lapidary Dynamo",
  "item.pumpkin_dynamics.lapidary_dynamo": "Lapidary Dynamo",
  "block.pumpkin_dynamics.gourmand_dynamo": "Gourmand Dynamo",
- "item.pumpkin_dynamics.gourmand_dynamo": "Gourmand Dynamo"
+ "item.pumpkin_dynamics.gourmand_dynamo": "Gourmand Dynamo",
+ "block.pumpkin_dynamics.disenchantment_dynamo": "Disenchantment Dynamo",
+ "item.pumpkin_dynamics.disenchantment_dynamo": "Disenchantment Dynamo",
+ "item.pumpkin_dynamics.output_augment": "Dynamo Output Augment",
+ "item.pumpkin_dynamics.efficiency_augment": "Dynamo Efficiency Augment"
 }

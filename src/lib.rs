@@ -9,7 +9,9 @@
 
 #![deny(missing_docs)]
 
+pub mod augments;
 pub mod content;
+pub mod disenchant;
 pub mod fuel;
 pub mod kinds;
 pub mod nbt;

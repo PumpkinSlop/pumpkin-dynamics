@@ -14,6 +14,12 @@ pub const NUMISMATIC: &str = "pumpkin_dynamics:numismatic_dynamo";
 pub const LAPIDARY: &str = "pumpkin_dynamics:lapidary_dynamo";
 /// Gourmand Dynamo: food.
 pub const GOURMAND: &str = "pumpkin_dynamics:gourmand_dynamo";
+/// Disenchantment Dynamo: enchanted items / XP bottles.
+pub const DISENCHANTMENT: &str = "pumpkin_dynamics:disenchantment_dynamo";
+/// Output augment (×2 PF/t, −15% fuel energy). Appended after every dynamo.
+pub const OUTPUT_AUGMENT: &str = "pumpkin_dynamics:output_augment";
+/// Efficiency augment (+10% fuel energy). Appended after output augment.
+pub const EFFICIENCY_AUGMENT: &str = "pumpkin_dynamics:efficiency_augment";
 /// Crafting part: copper coil.
 pub const COPPER_COIL: &str = "pumpkin_dynamics:copper_coil";
 /// Crafting part: redstone servo.
@@ -152,6 +158,40 @@ pub const RECIPES: &[Shaped] = &[
             ('S', REDSTONE_SERVO),
         ],
     ),
+    (
+        DISENCHANTMENT,
+        DISENCHANTMENT,
+        1,
+        &[" C ", "IFI", "ISI"],
+        &[
+            ('C', COPPER_COIL),
+            ('I', "minecraft:iron_ingot"),
+            ('F', "minecraft:experience_bottle"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
+    (
+        "pumpkin_dynamics:output_augment",
+        OUTPUT_AUGMENT,
+        1,
+        &[" C ", "RSR", " C "],
+        &[
+            ('C', COPPER_COIL),
+            ('R', "minecraft:redstone_block"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
+    (
+        "pumpkin_dynamics:efficiency_augment",
+        EFFICIENCY_AUGMENT,
+        1,
+        &[" C ", "GSG", " C "],
+        &[
+            ('C', COPPER_COIL),
+            ('G', "minecraft:gold_ingot"),
+            ('S', REDSTONE_SERVO),
+        ],
+    ),
 ];
 
 #[cfg(test)]
@@ -202,6 +242,9 @@ mod tests {
                 NUMISMATIC,
                 LAPIDARY,
                 GOURMAND,
+                DISENCHANTMENT,
+                OUTPUT_AUGMENT,
+                EFFICIENCY_AUGMENT,
             ]
         );
     }

@@ -17,7 +17,7 @@ All seven Thermal dynamos share this shell. Stirling already implements a subset
 
 | Feature | Thermal 1.20 | PF / ours | Status | Why |
 |---|---|---|---|---|
-| Base generation | 40 RF/t (`baseProcessTick`) | 40 PF/t | **done** (six dynamos) | Matches Thermal default |
+| Base generation | 40 RF/t (`baseProcessTick`) | 40 PF/t | **done** (seven dynamos) | Matches Thermal default |
 | Internal buffer | `EnergyStorageCoFH(BASE_ENERGY≈20,000)` | 20,000 PF | **done** | Same number |
 | Max extract / push | Thermal extract is ~buffer/50 (400 RF/t class) and **coil face only** | 160 PF/t, **back first, then any neighbour** | **partial** | Stirling chose 160 (4× gen). Extra neighbour push is intentional interoperability with Jack O’Storage; Thermal only emits through the coil |
 | Coil / output facing | 6-way `FACING_ALL`; coil **is** the output face | Horizontal 4-way `facing`; coil is always on top; energy leaves the **back** (placement opposite) | **partial** | Adding `up`/`down` to Stirling `facing` would shift inactive state indices and scramble worlds. New dynamos keep the Stirling 4-way layout so models/screens match |
@@ -26,9 +26,9 @@ All seven Thermal dynamos share this shell. Stirling already implements a subset
 | Redstone control | Ignored / Low / High via `rs_control_augment` | None | **blocked-by-platform** | `world.wit` has no received-redstone / neighbour-power query. Creeper `is-powered` is unrelated |
 | Waterlogged | `WATERLOGGED` + fluid state | Not waterlogged | **blocked-by-platform** | No plugin fluid-in-block / waterlogged placement API |
 | Item/fluid input sides | All sides except coil; coil input needs Transmission Coil Ducting | Player GUI slot only | **partial** | No item-pipe / fluid-duct APIs. Hoppers-into-plugin-BE not wired |
-| GUI | Machine GUI: fuel, energy, augment tab, redstone/config tabs | Hopper 5-slot: gen, burn, fuel, stored, info | **partial** | Reused on purpose. No augment tab (hopper has no extra slots). `open-gui` screen id is fork-only |
-| Persistence | Block entity NBT (fuel, energy, augments) | DynData JSON: pending, stored, burn_total, fuel stack | **done** for item fuel (incl. leftover buckets/bottles) | Enchanted-item NBT for Disenchantment is a separate gap |
-| Break drops | Block item + inventory | Block item (`SelfItem`) + fuel stack drop | **done** | |
+| GUI | Machine GUI: fuel, energy, augment tab, redstone/config tabs | Hopper 5-slot: gen, burn, fuel, stored, info | **partial** | Reused on purpose. No augment tab (hopper has no extra slots). Output/efficiency I install by sneak-RMB. `open-gui` screen id is fork-only |
+| Persistence | Block entity NBT (fuel, energy, augments) | DynData JSON: pending, stored, burn_total, fuel stack (+ `enchants`), `output`/`efficiency` flags | **done** for item fuel, leftover buckets/bottles, Disenchantment enchants list, and I-tier augments | Books restore via `add-enchantment` (Enchantments, not StoredEnchantments) — **partial** |
+| Break drops | Block item + inventory | Block item (`SelfItem`) + fuel stack + installed augments | **done** | RAM first; if the dynamo was never ticked into memory, read `DynData` from the block-entity NBT |
 | Energy network | Forge energy caps | `modkit-energy` IPC | **done** | |
 
 ---
@@ -116,7 +116,7 @@ Thermal: `thermal:dynamo_lapidary`. Ours: `pumpkin_dynamics:lapidary_dynamo`.
 
 ### Disenchantment Dynamo — enchanted items / books
 
-Thermal: `thermal:dynamo_disenchantment`.
+Thermal: `thermal:dynamo_disenchantment`. Ours: `pumpkin_dynamics:disenchantment_dynamo`.
 
 Energy from enchantments:
 
@@ -128,12 +128,13 @@ energy *= 8000                        // DEFAULT_ENERGY/2
 
 Plus dedicated **experience bottle = 32,000 RF**.
 
-| Piece | Status | Why |
-|---|---|---|
-| Block | **missing** | Not in this pass |
-| Experience bottle | **missing** | Would be a static fuel; held with the dynamo |
-| Enchanted tools / books | **partial / blocked-by-platform mix** | WIT `item-stack.get-enchantments` **exists**, so reading levels is possible. DynData only stores item **id + count**, so enchanted NBT would vanish on save. Full parity needs component persist (can do with `to-nbt` / `from-nbt` without new host APIs — not blocked, just not done) |
-| Min-cost table | **missing** | `Enchantment` WIT enum has no `getMinCost`; would hardcode vanilla costs |
+| Piece | Thermal RF | Ours PF | Status |
+|---|---|---|---|
+| Block | yes | registered, GUI, persist, drops | **done** (same 40/20k/160 shell; appended after Gourmand) |
+| Experience bottle | **32,000** | **32,000** | **done** |
+| Enchanted tools / gear | formula | same formula; `get-enchantments` | **partial** — WIT enum only (no custom enchants). Persist as `enchants` id:level list in DynData |
+| Enchanted books | formula | same formula; `to-nbt` `minecraft:stored_enchantments` (incl. nested `levels`) | **partial** — books restore with `add-enchantment` (Enchantments component, not StoredEnchantments) |
+| Min-cost table | `Enchantment.getMinCost(level)` | hardcoded vanilla 1.20/1.21 table in `disenchant.rs` | **done** for WIT-known enchants; unknown ids burn `level` |
 
 ---
 
@@ -158,8 +159,8 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 | Augment | Thermal effect | Status | Why |
 |---|---|---|---|
 | Integral Components I–III (`upgrade_augment_*`) | Base multiplier (hardened / reinforced / resonant class) | **missing** | No augment GUI slots (hopper is 5 display/fuel cells). Would need a larger `Screen` |
-| Dynamo Output (`dynamo_output_augment`) | ×2 / ×4 / ×8 RF/t, **−15 / −25 / −30%** energy per fuel | **missing** | Same |
-| Dynamo Fuel Efficiency (`dynamo_fuel_augment`) | **+10 / +35 / +85%** energy per fuel | **missing** | Same |
+| Dynamo Output (`dynamo_output_augment`) | ×2 / ×4 / ×8 RF/t, **−15 / −25 / −30%** energy per fuel | **partial** — I only (`pumpkin_dynamics:output_augment`): **×2 PF/t** and push 160→320, **−15%** energy per fuel. Sneak-RMB to install (one of this type). Persist + drop on break. GUI title/tooltip. No II/III |
+| Dynamo Fuel Efficiency (`dynamo_fuel_augment`) | **+10 / +35 / +85%** energy per fuel | **partial** — I only (`pumpkin_dynamics:efficiency_augment`): **+10%**. Same sneak-RMB / persist / drop / GUI. Combined with output I: `value × 85/100 × 110/100` (16,000 → 14,960) |
 | Dynamo Throttle (`dynamo_throttle_augment`) | `minProcessTick = 0` (stop instead of 10% waste) | **missing** as an item; **done** as default (we already stop) | |
 | RS Control (`rs_control_augment`) | Redstone ignore / low / high | **blocked-by-platform** | No redstone-power WIT |
 | Transmission Coil Ducting (side accessibility) | Insert items/fluids through coil | **blocked-by-platform** | No sided item/fluid handlers |
@@ -179,7 +180,7 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 | Received redstone / signal strength | **absent** | |
 | Waterlogged plugin blocks | **absent** | |
 | Sided item/fluid caps | **absent** | |
-| Item enchantments | `get-enchantments` **present** | Persist via `to-nbt` still ours to do |
+| Item enchantments | `get-enchantments` **present**; `to-nbt` for stored_enchantments on books | Persist as DynData `enchants` list. Books restore via `add-enchantment` (not StoredEnchantments) |
 | Food / fuel components | `data-component` enum has `food`, `cooking-fuel` | Values come back as untyped payloads; unused |
 | Plugin global state | `global_state!` (not `thread_local`) | Required on wasip3 |
 
@@ -191,5 +192,5 @@ Installed in the **Augmentation** tab. Basic dynamos have slots (1.12 tiers are 
 - Stirling behaviour and numbers stay frozen.
 - New dynamos copy Stirling: 40 PF/t, 20,000 PF buffer, 160 PF/t push, hopper GUI, DynData persist, fuel drop on break, same 4-way facing.
 - Compression and Magmatic fluid handling is **bucket/bottle-in-slot** and stays **partial**.
-- Registration order: Stirling block+item, copper coil, redstone servo, then Magmatic → Compression → Numismatic → Lapidary → Gourmand.
-- Disenchantment not in this pass (`get-enchantments` exists; DynData is id+count).
+- Registration order: Stirling block+item, copper coil, redstone servo, then Magmatic → Compression → Numismatic → Lapidary → Gourmand → **Disenchantment**, then **output augment** → **efficiency augment**.
+- Augments are items, not blocks. Install: sneak + right-click dynamo with the augment in hand. One of each type. Do not steal a GUI slot.
