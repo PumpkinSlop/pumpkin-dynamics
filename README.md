@@ -12,7 +12,8 @@ Power generators for PumpkinSlop servers (PumpkinMC fork, plugin API v0.2).
   you placed it against), then into any other neighbouring energy receiver.
 - Shows `active=true` (animated firebox) while burning.
 
-Energy buffers live in the host's shared energy registry (`pumpkin_modkit::energy`), so any plugin
+Energy buffers live in the `modkit-energy` library plugin (reached through `pumpkin_modkit::energy`
+over upstream IPC), so any plugin
 block with an insertable buffer receives power (for example a Jack O'Storage Controller).
 
 ## Recipes
@@ -27,6 +28,18 @@ block with an insertable buffer receives power (for example a Jack O'Storage Con
 
 - Mechanics written from scratch; art is original (drawn by script, no third-party assets).
 - Fuel loaded into a dynamo is not saved across server restarts yet (the energy buffer is host-side).
+
+## Dependencies
+
+- `pumpkin-modkit` @ `98d3c19` (modkit #15/#16) with `default-features = false, features = ["fork"]`.
+  Energy itself no longer needs the fork: it goes through the `modkit-energy` library plugin over
+  IPC. `fork` is kept only for fork-only host APIs the dynamo still uses: real custom block/item ids
+  (`block-content`, `block-placement`, `item-content`), `plugin-block-entity` ticks, the host
+  `resource-pack` builder, and `player.open-gui` returning the screen sync id (upstream `open-gui`
+  returns nothing, and the fuel screen is tracked by that id).
+- `modkit-energy.wasm` must be loaded next to `pumpkin_dynamics.wasm`; the plugin lists
+  `"modkit-energy"` in its metadata dependencies. Every plugin that shares energy (for example
+  Jack O'Storage) must use `modkit-energy` too, or power will not flow between them.
 
 ## Build
 

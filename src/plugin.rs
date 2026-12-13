@@ -114,7 +114,7 @@ impl Plugin for DynamicsPlugin {
             version: crate::VERSION.into(),
             authors: vec!["PumpkinSlop".into()],
             description: "Pumpkin Dynamics: Stirling Dynamo power generator.".into(),
-            dependencies: vec![],
+            dependencies: vec![pumpkin_modkit::energy::PLUGIN_ID.into()],
             permissions: vec![
                 permissions::FS_READ_DATA.into(),
                 permissions::FS_WRITE_DATA.into(),
@@ -306,10 +306,15 @@ fn dynamo_state(world: &World, pos: BlockPos) -> Option<(bool, usize)> {
     (count > 0 && id >= base && id < base + count).then(|| content::decode_index(id - base))
 }
 
+/// modkit's own `BlockPos` (used by the `modkit-energy` client) from the host position.
+fn epos(pos: BlockPos) -> pumpkin_modkit::chunk::BlockPos {
+    pumpkin_modkit::chunk::BlockPos::new(pos.x, pos.y, pos.z)
+}
+
 fn ensure_buffer(world: World, pos: BlockPos) {
     let _ = energy::create(
         world,
-        pos,
+        epos(pos),
         Buffer::new(fuel::BUFFER, fuel::GEN_PER_TICK, fuel::MAX_PUSH),
     );
 }
@@ -354,7 +359,7 @@ impl EventHandler<BlockBreakEvent> for OnBreak {
         let key = Key::new(&ev.target_world, ev.block_pos);
         let removed = STATE.with(|s| s.borrow_mut().dynamos.remove(&key));
         if removed.is_some() || dynamo_state(&ev.target_world, ev.block_pos).is_some() {
-            energy::remove(ev.target_world, ev.block_pos);
+            energy::remove(ev.target_world, epos(ev.block_pos));
         }
         // The fuel in the slot drops with the block.
         if let Some(Dynamo {
@@ -450,7 +455,7 @@ async fn open_screen(player: &Player, key: Key, pos: BlockPos) {
 
 /// Current numbers of the dynamo at `pos`.
 fn view_of(world: World, pos: BlockPos, key: &Key) -> View {
-    let stored = energy::get(world, pos).map_or(0, |b| b.stored);
+    let stored = energy::get(world, epos(pos)).map_or(0, |b| b.stored);
     STATE.with(|s| {
         s.borrow().dynamos.get(key).map_or(
             View {
@@ -773,7 +778,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let key = Key::new(&ev.target_world, pos);
         track(&ev.target_world, pos);
         let world = || event.get().ok().map(|e| e.target_world);
-        let buffer = match world().and_then(|w| energy::get(w, pos)) {
+        let buffer = match world().and_then(|w| energy::get(w, epos(pos))) {
             Some(b) => b,
             None => {
                 if let Some(w) = world() {
@@ -796,14 +801,16 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
             // set_storage's rates would cap this; refill in max-insert steps.
             let mut left = to_give;
             while left > 0 {
-                let n = world().map_or(0, |w| energy::give(w, pos, left));
+                let n = world().map_or(0, |w| energy::give(w, epos(pos), left));
                 if n <= 0 {
                     break;
                 }
                 left -= n;
             }
         }
-        let buffer = world().and_then(|w| energy::get(w, pos)).unwrap_or(buffer);
+        let buffer = world()
+            .and_then(|w| energy::get(w, epos(pos)))
+            .unwrap_or(buffer);
         // Start the next fuel item once the current one is spent and the buffer has room.
         STATE.with(|s| {
             if let Some(d) = s.borrow_mut().dynamos.get_mut(&key) {
@@ -818,7 +825,7 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         let pending = STATE.with(|s| s.borrow().dynamos.get(&key).map_or(0, |d| d.pending));
         let made = fuel::generate(pending, buffer.room());
         let made = if made > 0 {
-            world().map_or(0, |w| energy::give(w, pos, made))
+            world().map_or(0, |w| energy::give(w, epos(pos), made))
         } else {
             0
         };
@@ -840,13 +847,19 @@ impl EventHandler<PluginBlockEntityTickEvent> for OnTick {
         };
         energy::push_to_neighbours(
             world,
-            pos,
+            epos(pos),
             Some(content::output_offset(facing)),
             fuel::MAX_PUSH,
-            is_dynamo,
+            |p| {
+                is_dynamo(BlockPos {
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                })
+            },
         );
         let stored_now = world()
-            .and_then(|w| energy::get(w, pos))
+            .and_then(|w| energy::get(w, epos(pos)))
             .map_or(0, |b| b.stored);
         let view = STATE.with(|s| {
             s.borrow().dynamos.get(&key).map(|d| View {
