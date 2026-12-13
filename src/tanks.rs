@@ -71,6 +71,16 @@ pub fn is_full_bucket(amount: i64) -> bool {
     amount == BUCKET_MB
 }
 
+/// True when the hand still holds `expected` (`None` = empty), so overwrite is safe.
+#[must_use]
+pub fn hand_still_ours(held: Option<&str>, expected: Option<&str>) -> bool {
+    match (held, expected) {
+        (None, None) => true,
+        (Some(h), Some(e)) => crate::fuel::normalize(h) == crate::fuel::normalize(e),
+        _ => false,
+    }
+}
+
 /// If the slot holds a fill container and `room_mb` ≥ 1000, consume one and leave
 /// the empty container (or drop it when more fill remains).
 pub fn pour_container(
@@ -333,5 +343,21 @@ mod tests {
         );
         assert!(!r.accepted);
         assert_eq!(slot, Some(FuelStack::plain("minecraft:lava_bucket", 1)));
+    }
+
+    #[test]
+    fn hand_restore_only_when_ours() {
+        assert!(hand_still_ours(None, None));
+        assert!(hand_still_ours(Some("bucket"), Some("minecraft:bucket")));
+        assert!(hand_still_ours(
+            Some("minecraft:bucket"),
+            Some("minecraft:bucket")
+        ));
+        assert!(!hand_still_ours(
+            Some("minecraft:diamond_sword"),
+            Some("minecraft:bucket")
+        ));
+        assert!(!hand_still_ours(Some("bucket"), None));
+        assert!(!hand_still_ours(None, Some("minecraft:bucket")));
     }
 }
